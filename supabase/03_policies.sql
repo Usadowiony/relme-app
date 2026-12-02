@@ -3,7 +3,7 @@
 -- =============================================================================
 -- Run after 01_schema.sql and 02_functions.sql (policies call has_role()).
 -- RULE: update in place whenever a policy changes in the live DB.
--- Last synced with live DB: 2026-11-11 (T5.3)
+-- Last synced with live DB: 2026-12-01 (T7 paths)
 -- =============================================================================
 
 -- ---------- answer_tags ----------
@@ -81,6 +81,27 @@ CREATE POLICY "modules_admin_all" ON public.modules AS PERMISSIVE FOR ALL TO pub
   WITH CHECK (has_role('admin'::app_role));
 CREATE POLICY "modules_select_live" ON public.modules AS PERMISSIVE FOR SELECT TO public
   USING (((auth.uid() IS NOT NULL) AND (live_version_id IS NOT NULL)));
+
+-- ---------- paths / path_drafts / user_paths / module_paths (T7) ----------
+-- paths: każdy zalogowany czyta (aplikacja potrzebuje układu swojej ścieżki);
+-- zmiany układu wyłącznie przez RPC (publish_path_rpc).
+CREATE POLICY "paths_select_auth" ON public.paths AS PERMISSIVE FOR SELECT TO authenticated
+  USING (true);
+
+-- path_drafts: admin czyta; zapis tylko przez RPC.
+CREATE POLICY "path_drafts_admin_select" ON public.path_drafts AS PERMISSIVE FOR SELECT TO public
+  USING (has_role('admin'::app_role));
+
+-- user_paths: właściciel i admin czytają; zapis tylko trigger (SECURITY DEFINER).
+CREATE POLICY "user_paths_owner_select" ON public.user_paths AS PERMISSIVE FOR SELECT TO public
+  USING ((auth.uid() = user_id));
+CREATE POLICY "user_paths_admin_select" ON public.user_paths AS PERMISSIVE FOR SELECT TO public
+  USING (has_role('admin'::app_role));
+
+-- module_paths: tylko admin (filtr biblioteki i walidacja w panelu).
+CREATE POLICY "module_paths_admin_all" ON public.module_paths AS PERMISSIVE FOR ALL TO public
+  USING (has_role('admin'::app_role))
+  WITH CHECK (has_role('admin'::app_role));
 
 -- ---------- profiles ----------
 CREATE POLICY "profiles_select_own" ON public.profiles AS PERMISSIVE FOR SELECT TO authenticated

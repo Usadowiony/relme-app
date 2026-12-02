@@ -5,9 +5,12 @@ import type {
   ModuleEditorData,
   ModuleFlowData,
   ModuleListItem,
+  ModuleSettings,
   ModuleVersion,
 } from '../types/modules'
+import type { Path } from '../types/paths'
 import { assertValidFlowStructure, normalizeFlow, validateFlowContent } from '../utils/moduleFlow'
+import { normalizeLayout } from '../utils/pathLayout'
 import { rpcError } from './draftConflict'
 
 // ============================================================
@@ -49,12 +52,14 @@ function toVersion(row: Record<string, unknown>): ModuleVersion {
 
 /** Lista modułów dla panelu: liczba widoków w szkicu + informacja o wersji live. */
 export async function getModules(): Promise<ModuleListItem[]> {
-  const [modulesRes, draftsRes] = await Promise.all([
+  const [modulesRes, draftsRes, pathsRes] = await Promise.all([
     supabase.from('modules').select('*').order('created_at', { ascending: false }),
     supabase.from('module_drafts').select('module_id, flow_data'),
+    supabase.from('module_paths').select('module_id, path_id'),
   ])
   if (modulesRes.error) throw new Error('Nie udało się pobrać modułów.')
   if (draftsRes.error) throw new Error('Nie udało się pobrać szkiców modułów.')
+  if (pathsRes.error) throw new Error('Nie udało się pobrać ścieżek modułów.')
 
   const modules = (modulesRes.data ?? []) as Module[]
   const liveIds = modules.map(m => m.live_version_id).filter((id): id is string => id !== null)
@@ -68,63 +73,111 @@ export async function getModules(): Promise<ModuleListItem[]> {
     (draftsRes.data ?? []).map(d => [d.module_id as string, normalizeFlow(d.flow_data).views.length])
   )
   const liveById = new Map((liveRes.data ?? []).map(v => [v.id as string, v as ModuleListItem['live_version']]))
+  const pathIds = groupPathIds(pathsRes.data ?? [])
 
   return modules.map(m => ({
     ...m,
     draft_view_count: viewCount.get(m.id) ?? 0,
     live_version: m.live_version_id ? liveById.get(m.live_version_id) ?? null : null,
+    path_ids: pathIds.get(m.id) ?? [],
   }))
 }
 
 /** Moduł + szkic do edytora. null = moduł nie istnieje. */
 export async function getModuleEditorData(id: string): Promise<ModuleEditorData | null> {
-  const [moduleRes, draftRes] = await Promise.all([
+  const [moduleRes, draftRes, pathsRes, allPathsRes] = await Promise.all([
     supabase.from('modules').select('*').eq('id', id).maybeSingle(),
     supabase.from('module_drafts').select('*').eq('module_id', id).maybeSingle(),
+    supabase.from('module_paths').select('path_id').eq('module_id', id),
+    supabase.from('paths').select('*').order('position', { ascending: true }),
   ])
-  if (moduleRes.error || draftRes.error) throw new Error('Błąd podczas pobierania modułu.')
+  if (moduleRes.error || draftRes.error || pathsRes.error || allPathsRes.error) {
+    throw new Error('Błąd podczas pobierania modułu.')
+  }
   if (!moduleRes.data || !draftRes.data) return null
 
-  return { module: moduleRes.data as Module, draft: toDraft(draftRes.data) }
+  return {
+    module: moduleRes.data as Module,
+    draft: toDraft(draftRes.data),
+    pathIds: (pathsRes.data ?? []).map(r => r.path_id as string),
+    paths: (allPathsRes.data ?? []).map(p => ({ ...(p as Path), layout: normalizeLayout(p.layout) })),
+  }
 }
 
-/** Tworzy nowy moduł (pusty szkic tworzy trigger w bazie). */
-export async function createModule(title: string, description?: string): Promise<Module> {
-  await assertAdminRole()
-
-  if (!title || title.trim().length === 0) {
-    throw new Error('Tytuł modułu nie może być pusty.')
+/** module_paths rows → module id → path ids. */
+export function groupPathIds(rows: { module_id: unknown; path_id: unknown }[]): Map<string, string[]> {
+  const byModule = new Map<string, string[]>()
+  for (const r of rows) {
+    const list = byModule.get(r.module_id as string) ?? []
+    list.push(r.path_id as string)
+    byModule.set(r.module_id as string, list)
   }
+  return byModule
+}
+
+/** Replaces the module's allowed paths (empty = universal). */
+async function setModulePaths(moduleId: string, pathIds: string[]): Promise<void> {
+  const { error: delError } = await supabase.from('module_paths').delete().eq('module_id', moduleId)
+  if (delError) throw new Error('Nie udało się zapisać ścieżek modułu.')
+  if (pathIds.length === 0) return
+
+  const { error } = await supabase
+    .from('module_paths')
+    .insert(pathIds.map(path_id => ({ module_id: moduleId, path_id })))
+  if (error) throw new Error('Nie udało się zapisać ścieżek modułu.')
+}
+
+function assertSettings(settings: ModuleSettings): void {
+  if (!settings.title.trim()) throw new Error('Tytuł modułu nie może być pusty.')
+}
+
+/** Tworzy nowy moduł (pusty szkic tworzy trigger w bazie) razem z typem i ścieżkami. */
+export async function createModule(settings: ModuleSettings): Promise<Module> {
+  await assertAdminRole()
+  assertSettings(settings)
 
   const { data: { user } } = await supabase.auth.getUser()
 
   const { data, error } = await supabase
     .from('modules')
     .insert({
-      title: title.trim(),
-      description: description?.trim() || null,
+      title: settings.title.trim(),
+      description: settings.description?.trim() || null,
+      kind: settings.kind,
       created_by: user?.id ?? null,
     })
     .select()
     .single()
 
-  if (error) throw error
-  return data as Module
+  if (error) throw new Error(error.message || 'Nie udało się utworzyć modułu.')
+  const created = data as Module
+  await setModulePaths(created.id, settings.pathIds)
+  return created
 }
 
-/** Aktualizuje metadane modułu (tytuł, opis). */
-export async function updateModule(
-  id: string,
-  updates: { title?: string; description?: string | null }
-): Promise<void> {
+/**
+ * Zapisuje ustawienia modułu (tytuł, opis, typ, ścieżki). Tytuł, opis i typ
+ * są metadanymi – zmiana jest od razu widoczna w aplikacji (nie wymaga nowej wersji).
+ */
+export async function updateModuleSettings(id: string, settings: ModuleSettings): Promise<Module> {
   await assertAdminRole()
+  assertSettings(settings)
 
-  const { error } = await supabase
+  const { data, error } = await supabase
     .from('modules')
-    .update({ ...updates, updated_at: new Date().toISOString() })
+    .update({
+      title: settings.title.trim(),
+      description: settings.description?.trim() || null,
+      kind: settings.kind,
+      updated_at: new Date().toISOString(),
+    })
     .eq('id', id)
+    .select()
+    .single()
 
-  if (error) throw error
+  if (error) throw new Error(error.message || 'Nie udało się zapisać ustawień modułu.')
+  await setModulePaths(id, settings.pathIds)
+  return data as Module
 }
 
 /** Usuwa moduł. Baza blokuje usunięcie modułu, który był kiedykolwiek opublikowany. */

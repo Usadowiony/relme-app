@@ -156,7 +156,7 @@ export function QuizManagementPage() {
           <div>
             {/* Breadcrumbs */}
             <div className="text-[11px] xl:text-[12px] font-semibold tracking-wider text-primary/90 mb-1.5 font-manrope">
-              Panel Admina &gt; Zarządzanie Quizem &gt; {tabLabels[activeTab]}
+              Panel Admina &gt; Onboarding &gt; Quiz &gt; {tabLabels[activeTab]}
             </div>
 
             <div className="flex flex-wrap items-center gap-3">

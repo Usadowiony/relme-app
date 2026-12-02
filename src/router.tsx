@@ -2,6 +2,7 @@ import { createBrowserRouter, redirect, Outlet, useNavigation } from 'react-rout
 import type { LoaderFunctionArgs } from 'react-router-dom'
 import { supabase } from './api/supabase'
 import { getModuleEditorData } from './api/modules.api'
+import { getPathEditorData } from './api/paths.api'
 import { getMyProfile, isProfileOnboardingComplete, getQuizCompleted } from './api/profile.api'
 import { getUserQuizResult } from './api/quiz.api'
 import type { AppRole, Profile } from './types/auth'
@@ -23,6 +24,7 @@ import DashboardLayout from './components/layout/DashboardLayout'
 import { QuizManagementPage } from './pages/admin/quiz/QuizManagementPage'
 import { ModulesListPage } from './pages/admin/modules/ModulesListPage'
 import { ModuleEditorPage } from './pages/admin/modules/ModuleEditorPage'
+import { PathsPage } from './pages/admin/paths/PathsPage'
 
 // =============================================
 // TYPY LEJKA AUTORYZACJI
@@ -196,6 +198,13 @@ async function moduleEditorLoader({ params }: LoaderFunctionArgs) {
   return data
 }
 
+// Admin — edytor ścieżek (/admin/paths/:slug; bez sluga = pierwsza ścieżka)
+async function pathEditorLoader({ params }: LoaderFunctionArgs) {
+  const guard = await adminLoader()
+  if (guard instanceof Response) return guard
+  return getPathEditorData(params.slug)
+}
+
 // =============================================
 // ROOT LAYOUT: GlobalLoader + AuthProvider
 // =============================================
@@ -264,9 +273,12 @@ export const router = createBrowserRouter([
           { path: '/dashboard', loader: dashboardLoader, element: <DashboardHome /> },
 
           // --- Strefa admina ---
-          { path: '/admin/quiz', loader: adminLoader, element: <QuizManagementPage /> },
+          { path: '/admin/onboarding', loader: adminLoader, element: <QuizManagementPage /> },
+          { path: '/admin/quiz', loader: () => redirect('/admin/onboarding') }, // old address
           { path: '/admin/modules', loader: adminLoader, element: <ModulesListPage /> },
           { path: '/admin/modules/:moduleId', loader: moduleEditorLoader, element: <ModuleEditorPage /> },
+          { path: '/admin/paths', loader: pathEditorLoader, element: <PathsPage /> },
+          { path: '/admin/paths/:slug', loader: pathEditorLoader, element: <PathsPage /> },
 
           // --- Catch-all ---
           { path: '*', loader: dashboardLoader, element: <NotFoundPage /> },

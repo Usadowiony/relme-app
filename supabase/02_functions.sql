@@ -5,7 +5,7 @@
 -- Includes triggers on auth.users (new-user bootstrap) and the DDL event trigger
 -- that auto-enables RLS on new public tables.
 -- RULE: update in place whenever a function/trigger changes in the live DB.
--- Last synced with live DB: 2026-11-11 (T5.3)
+-- Last synced with live DB: 2026-12-01 (T7 paths)
 -- =============================================================================
 
 -- ---------- Role helper (used by all admin policies) ----------
@@ -915,6 +915,252 @@ BEGIN
 END;
 $function$;
 
+-- ---------- Paths (T7) ----------
+-- ---------- Przypisanie ścieżki z wyniku quizu ----------
+-- Ścieżka nadawana RAZ (pierwszy wynik z rozpoznaną ścieżką); kolejne wyniki
+-- (np. admin testujący quiz) jej nie zmieniają – decyzja autora 01.12.2026.
+CREATE OR REPLACE FUNCTION public.assign_user_path_from_result()
+ RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path TO 'public'
+AS $function$
+DECLARE
+  v_path_id uuid;
+BEGIN
+  IF NEW.user_id IS NULL THEN
+    RETURN NEW;
+  END IF;
+
+  SELECT id INTO v_path_id FROM public.paths WHERE slug = NEW.computed_result->>'relation_path';
+  IF v_path_id IS NULL THEN
+    RETURN NEW;
+  END IF;
+
+  INSERT INTO public.user_paths (user_id, path_id)
+  VALUES (NEW.user_id, v_path_id)
+  ON CONFLICT (user_id) DO NOTHING;
+  RETURN NEW;
+END;
+$function$;
+
+-- ---------- Walidacja układu (wywoływana przy publikacji) ----------
+-- Rzuca wyjątek z pierwszym znalezionym błędem (komunikat dla admina).
+CREATE OR REPLACE FUNCTION public.validate_path_layout(p_path_id uuid, p_layout jsonb)
+ RETURNS void LANGUAGE plpgsql STABLE SET search_path TO 'public'
+AS $function$
+DECLARE
+  ch jsonb;
+  v_no integer := 0;
+  v_rows integer;
+  v_title text;
+  v_nodes text[];
+  v_modules text[];
+  v_bad text;
+BEGIN
+  IF (p_layout->>'schema_version') IS DISTINCT FROM '1'
+     OR jsonb_typeof(p_layout->'chapters') IS DISTINCT FROM 'array' THEN
+    RAISE EXCEPTION 'Nieprawidłowa struktura ścieżki.';
+  END IF;
+  IF jsonb_array_length(p_layout->'chapters') = 0 THEN
+    RAISE EXCEPTION 'Ścieżka musi mieć co najmniej jeden rozdział.';
+  END IF;
+
+  IF EXISTS (
+    SELECT 1 FROM jsonb_array_elements(p_layout->'chapters') c
+    GROUP BY c->>'id' HAVING count(*) > 1 OR c->>'id' IS NULL
+  ) THEN
+    RAISE EXCEPTION 'Nieprawidłowe identyfikatory rozdziałów.';
+  END IF;
+
+  FOR ch IN SELECT value FROM jsonb_array_elements(p_layout->'chapters')
+  LOOP
+    v_no := v_no + 1;
+    v_title := btrim(COALESCE(ch->>'title', ''));
+    IF v_title = '' THEN
+      RAISE EXCEPTION 'Rozdział % nie ma nazwy.', v_no;
+    END IF;
+
+    IF jsonb_typeof(ch->'rows') IS DISTINCT FROM 'number'
+       OR jsonb_typeof(ch->'nodes') IS DISTINCT FROM 'array'
+       OR jsonb_typeof(ch->'edges') IS DISTINCT FROM 'array' THEN
+      RAISE EXCEPTION 'Rozdział „%”: nieprawidłowa struktura.', v_title;
+    END IF;
+    v_rows := (ch->>'rows')::integer;
+
+    IF jsonb_array_length(ch->'nodes') = 0 THEN
+      RAISE EXCEPTION 'Rozdział „%” nie ma żadnego modułu.', v_title;
+    END IF;
+
+    IF EXISTS (
+      SELECT 1 FROM jsonb_array_elements(ch->'nodes') n
+      WHERE jsonb_typeof(n->'row') IS DISTINCT FROM 'number'
+         OR jsonb_typeof(n->'col') IS DISTINCT FROM 'number'
+         OR (n->>'row')::integer NOT BETWEEN 0 AND v_rows - 1
+         OR (n->>'col')::integer NOT BETWEEN 0 AND 2
+    ) THEN
+      RAISE EXCEPTION 'Rozdział „%”: moduł leży poza siatką.', v_title;
+    END IF;
+
+    IF EXISTS (
+      SELECT 1 FROM jsonb_array_elements(ch->'nodes') n
+      GROUP BY n->>'row', n->>'col' HAVING count(*) > 1
+    ) THEN
+      RAISE EXCEPTION 'Rozdział „%”: dwa moduły w jednym polu siatki.', v_title;
+    END IF;
+
+    IF EXISTS (
+      SELECT 1
+        FROM (
+          SELECT
+            (SELECT x.n FROM jsonb_array_elements(ch->'nodes') AS x(n) WHERE x.n->>'id' = ed.e->>'from' LIMIT 1) AS a,
+            (SELECT x.n FROM jsonb_array_elements(ch->'nodes') AS x(n) WHERE x.n->>'id' = ed.e->>'to' LIMIT 1) AS b
+          FROM jsonb_array_elements(ch->'edges') AS ed(e)
+        ) t
+       WHERE t.a IS NULL OR t.b IS NULL
+          OR (t.a->>'row')::integer >= (t.b->>'row')::integer
+    ) THEN
+      RAISE EXCEPTION 'Rozdział „%”: połączenie musi prowadzić w dół, między modułami tego rozdziału.', v_title;
+    END IF;
+
+    IF EXISTS (
+      SELECT 1 FROM jsonb_array_elements(ch->'edges') e
+      GROUP BY e->>'from', e->>'to' HAVING count(*) > 1
+    ) THEN
+      RAISE EXCEPTION 'Rozdział „%”: zdublowane połączenie.', v_title;
+    END IF;
+  END LOOP;
+
+  -- Węzły całej ścieżki: unikalne id, każdy moduł raz, istnieje, opublikowany, dozwolony.
+  SELECT array_agg(n->>'id'), array_agg(n->>'module_id')
+    INTO v_nodes, v_modules
+    FROM jsonb_array_elements(p_layout->'chapters') c,
+         jsonb_array_elements(c->'nodes') n;
+
+  IF array_position(v_nodes, NULL) IS NOT NULL
+     OR array_position(v_modules, NULL) IS NOT NULL
+     OR (SELECT count(DISTINCT x) FROM unnest(v_nodes) x) <> cardinality(v_nodes) THEN
+    RAISE EXCEPTION 'Nieprawidłowe identyfikatory modułów w układzie.';
+  END IF;
+
+  SELECT x INTO v_bad FROM unnest(v_modules) x GROUP BY x HAVING count(*) > 1 LIMIT 1;
+  IF v_bad IS NOT NULL THEN
+    RAISE EXCEPTION 'Moduł „%” występuje na ścieżce więcej niż raz.',
+      COALESCE((SELECT title FROM public.modules WHERE id::text = v_bad), v_bad);
+  END IF;
+
+  IF EXISTS (
+    SELECT 1 FROM unnest(v_modules) x
+    WHERE NOT EXISTS (SELECT 1 FROM public.modules m WHERE m.id::text = x)
+  ) THEN
+    RAISE EXCEPTION 'Układ zawiera moduł, który został usunięty.';
+  END IF;
+
+  SELECT m.title INTO v_bad
+    FROM public.modules m
+   WHERE m.id::text = ANY (v_modules) AND m.live_version_id IS NULL
+   LIMIT 1;
+  IF v_bad IS NOT NULL THEN
+    RAISE EXCEPTION 'Moduł „%” nie jest opublikowany.', v_bad;
+  END IF;
+
+  SELECT m.title INTO v_bad
+    FROM public.modules m
+   WHERE m.id::text = ANY (v_modules)
+     AND EXISTS (SELECT 1 FROM public.module_paths mp WHERE mp.module_id = m.id)
+     AND NOT EXISTS (SELECT 1 FROM public.module_paths mp WHERE mp.module_id = m.id AND mp.path_id = p_path_id)
+   LIMIT 1;
+  IF v_bad IS NOT NULL THEN
+    RAISE EXCEPTION 'Moduł „%” nie jest przypisany do tej ścieżki.', v_bad;
+  END IF;
+END;
+$function$;
+
+-- ---------- RPC panelu ----------
+-- Autozapis szkicu. RL409, gdy szkic zmienił się w innym oknie. Zwraca nową rewizję.
+CREATE OR REPLACE FUNCTION public.save_path_draft_rpc(p_path_id uuid, p_layout jsonb, p_expected_revision integer)
+ RETURNS integer LANGUAGE plpgsql SECURITY DEFINER SET search_path TO 'public'
+AS $function$
+DECLARE
+  v_revision integer;
+BEGIN
+  IF NOT public.has_role('admin') THEN
+    RAISE EXCEPTION 'Brak uprawnień administratora.';
+  END IF;
+
+  IF (p_layout->>'schema_version') IS DISTINCT FROM '1'
+     OR jsonb_typeof(p_layout->'chapters') IS DISTINCT FROM 'array' THEN
+    RAISE EXCEPTION 'Nieprawidłowa struktura ścieżki.';
+  END IF;
+
+  UPDATE public.path_drafts
+     SET layout = p_layout, revision = revision + 1, updated_by = auth.uid(), updated_at = now()
+   WHERE path_id = p_path_id AND revision = p_expected_revision
+  RETURNING revision INTO v_revision;
+
+  IF v_revision IS NULL THEN
+    IF NOT EXISTS (SELECT 1 FROM public.path_drafts WHERE path_id = p_path_id) THEN
+      RAISE EXCEPTION 'Ścieżka nie istnieje.';
+    END IF;
+    RAISE EXCEPTION 'Szkic ścieżki został zmieniony w innym oknie lub przez inną osobę.' USING ERRCODE = 'RL409';
+  END IF;
+
+  RETURN v_revision;
+END;
+$function$;
+
+-- Publikacja: szkic (dokładnie ten, który widzi admin) → paths.layout, po walidacji.
+CREATE OR REPLACE FUNCTION public.publish_path_rpc(p_path_id uuid, p_expected_revision integer)
+ RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path TO 'public'
+AS $function$
+DECLARE
+  v_draft public.path_drafts%ROWTYPE;
+BEGIN
+  IF NOT public.has_role('admin') THEN
+    RAISE EXCEPTION 'Brak uprawnień administratora.';
+  END IF;
+
+  SELECT * INTO v_draft FROM public.path_drafts WHERE path_id = p_path_id FOR UPDATE;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Ścieżka nie istnieje.';
+  END IF;
+  IF v_draft.revision IS DISTINCT FROM p_expected_revision THEN
+    RAISE EXCEPTION 'Szkic ścieżki został zmieniony w innym oknie lub przez inną osobę.' USING ERRCODE = 'RL409';
+  END IF;
+
+  PERFORM public.validate_path_layout(p_path_id, v_draft.layout);
+
+  UPDATE public.paths
+     SET layout = v_draft.layout, published_at = now(), published_by = auth.uid()
+   WHERE id = p_path_id;
+END;
+$function$;
+
+-- Odrzucenie zmian: szkic := opublikowany układ. Zwraca nową rewizję.
+CREATE OR REPLACE FUNCTION public.discard_path_draft_rpc(p_path_id uuid, p_expected_revision integer)
+ RETURNS integer LANGUAGE plpgsql SECURITY DEFINER SET search_path TO 'public'
+AS $function$
+DECLARE
+  v_revision integer;
+BEGIN
+  IF NOT public.has_role('admin') THEN
+    RAISE EXCEPTION 'Brak uprawnień administratora.';
+  END IF;
+
+  UPDATE public.path_drafts d
+     SET layout = p.layout, revision = d.revision + 1, updated_by = auth.uid(), updated_at = now()
+    FROM public.paths p
+   WHERE d.path_id = p_path_id AND p.id = p_path_id AND d.revision = p_expected_revision
+  RETURNING d.revision INTO v_revision;
+
+  IF v_revision IS NULL THEN
+    IF NOT EXISTS (SELECT 1 FROM public.path_drafts WHERE path_id = p_path_id) THEN
+      RAISE EXCEPTION 'Ścieżka nie istnieje.';
+    END IF;
+    RAISE EXCEPTION 'Szkic ścieżki został zmieniony w innym oknie lub przez inną osobę.' USING ERRCODE = 'RL409';
+  END IF;
+
+  RETURN v_revision;
+END;
+$function$;
+
 -- ---------- Triggers ----------
 CREATE TRIGGER set_profiles_updated_at BEFORE UPDATE ON public.profiles FOR EACH ROW EXECUTE FUNCTION set_profile_updated_at();
 CREATE TRIGGER on_auth_user_created AFTER INSERT ON auth.users FOR EACH ROW EXECUTE FUNCTION handle_new_user_profile();
@@ -924,3 +1170,4 @@ CREATE TRIGGER module_versions_guard BEFORE UPDATE OR DELETE ON public.module_ve
 CREATE TRIGGER modules_delete_guard BEFORE DELETE ON public.modules FOR EACH ROW EXECUTE FUNCTION public.modules_delete_guard();
 CREATE TRIGGER modules_create_draft AFTER INSERT ON public.modules FOR EACH ROW EXECUTE FUNCTION public.modules_create_draft();
 CREATE TRIGGER quiz_versions_guard BEFORE UPDATE OR DELETE ON public.quiz_versions FOR EACH ROW EXECUTE FUNCTION public.quiz_versions_guard();
+CREATE TRIGGER quiz_submissions_assign_path AFTER INSERT OR UPDATE OF computed_result ON public.quiz_submissions FOR EACH ROW EXECUTE FUNCTION public.assign_user_path_from_result();

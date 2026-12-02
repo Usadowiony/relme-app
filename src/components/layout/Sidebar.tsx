@@ -2,9 +2,7 @@ import {
   Home,
   List,
   LayoutGrid,
-  Calendar,
-  Headset,
-  Users,
+  Route,
   BarChart,
   Settings,
   Flag,
@@ -32,11 +30,10 @@ type NavItem = {
 
 const NAV_ITEMS: NavItem[] = [
   { label: 'Strona główna', icon: Home, path: '/dashboard', roles: ['user', 'mentor', 'admin'] },
-  { label: 'Quiz', icon: List, path: '/admin/quiz', roles: ['admin'] },
+  // Quick access to the main editors (decision 01.12.2026).
+  { label: 'Onboarding', icon: List, path: '/admin/onboarding', roles: ['admin'] },
   { label: 'Moduły', icon: LayoutGrid, path: '/admin/modules', roles: ['admin'] },
-  { label: 'Kalendarz', icon: Calendar, path: '/calendar', roles: ['admin'] },
-  { label: 'Mentorzy', icon: Headset, path: '/mentors', roles: ['admin'] },
-  { label: 'Użytkownicy', icon: Users, path: '/users', roles: ['admin'] },
+  { label: 'Ścieżki', icon: Route, path: '/admin/paths', roles: ['admin'] },
   { label: 'Analityka', icon: BarChart, path: '/analytics', roles: ['admin'] },
 ]
 

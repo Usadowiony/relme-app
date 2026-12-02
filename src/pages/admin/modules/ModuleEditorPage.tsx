@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react'
+import { useMemo, useRef, useState } from 'react'
 import type { PointerEvent, RefObject } from 'react'
 import { Link, useLoaderData } from 'react-router-dom'
 import { Reorder, useDragControls } from 'framer-motion'
@@ -10,9 +10,22 @@ import {
   Pencil,
   Play,
   Plus,
+  Settings2,
   Trash2,
 } from 'lucide-react'
-import type { BlockConfigMap, BlockType, ModuleEditorData, ModuleVersion, ModuleView } from '../../../types/modules'
+import type {
+  BlockConfigMap,
+  BlockType,
+  ModuleEditorData,
+  ModuleSettings,
+  ModuleVersion,
+  ModuleView,
+} from '../../../types/modules'
+import { MODULE_KIND_LABELS } from '../../../types/paths'
+import { updateModuleSettings } from '../../../api/modules.api'
+import { MODULE_KIND_COLORS } from '../../../components/admin/moduleKind'
+import { ModuleKindIcon } from '../../../components/admin/ModuleKindIcon'
+import { ModuleSettingsModal } from './components/ModuleSettingsModal'
 import { createDefaultConfig, flowsEqual, validateView } from '../../../utils/moduleFlow'
 import { Toast } from '../../../components/ui/popups/Toast'
 import { DraftConflictNotice, SaveIndicator } from '../../../components/admin/DraftStatus'
@@ -35,7 +48,22 @@ export function ModuleEditorPage() {
 }
 
 function ModuleEditor({ data }: { data: ModuleEditorData }) {
-  const { module, draft } = data
+  const { draft, paths } = data
+  // Metadata (title, description, kind, paths) is edited in "Ustawienia modułu".
+  const [module, setModule] = useState(data.module)
+  const [pathIds, setPathIds] = useState(data.pathIds)
+  const [isSettingsOpen, setIsSettingsOpen] = useState(false)
+  const settings = useMemo<ModuleSettings>(
+    () => ({ title: module.title, description: module.description, kind: module.kind, pathIds }),
+    [module, pathIds]
+  )
+
+  const handleSaveSettings = async (next: ModuleSettings) => {
+    const saved = await updateModuleSettings(module.id, next)
+    setModule(saved)
+    setPathIds(next.pathIds)
+    setIsSettingsOpen(false)
+  }
 
   // The draft is always editable; users only ever see the live version.
   const { flow, addView, updateViewConfig, removeView, reorderViews, replaceFlow } = useModuleFlow(draft.flow_data)
@@ -118,6 +146,13 @@ function ModuleEditor({ data }: { data: ModuleEditorData }) {
           <div className="mt-2 flex items-center gap-3">
             <h1 className="text-3xl font-manrope font-semibold tracking-tight truncate">{module.title}</h1>
             <LiveBadge live={versions.liveVersion} hasLivePointer={versions.liveVersionId !== null} />
+            <span
+              className="flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-bold"
+              style={{ backgroundColor: `${MODULE_KIND_COLORS[module.kind]}1A`, color: MODULE_KIND_COLORS[module.kind] }}
+            >
+              <ModuleKindIcon kind={module.kind} className="size-3.5" />
+              {MODULE_KIND_LABELS[module.kind]}
+            </span>
           </div>
           {draftDiffersFromLive && (
             <p className="mt-1.5 flex items-center gap-1.5 text-[12px] text-[#B26B00]">
@@ -129,6 +164,13 @@ function ModuleEditor({ data }: { data: ModuleEditorData }) {
 
         <div className="flex items-center gap-3">
           <SaveIndicator status={saveStatus} onRetry={handleRetrySave} />
+          <button
+            type="button"
+            onClick={() => setIsSettingsOpen(true)}
+            className="flex items-center gap-2 px-5 py-2.5 rounded-full border border-dark/20 text-[13px] font-semibold text-dark hover:bg-neutral cursor-pointer"
+          >
+            <Settings2 className="size-4" /> Ustawienia
+          </button>
           <button
             type="button"
             disabled
@@ -208,6 +250,15 @@ function ModuleEditor({ data }: { data: ModuleEditorData }) {
         onLoadVersion={v => replaceFlow(v.flow_data)}
         onPublish={versions.publish}
         onDelete={versions.remove}
+      />
+
+      <ModuleSettingsModal
+        isOpen={isSettingsOpen}
+        mode="edit"
+        initial={settings}
+        paths={paths}
+        onSubmit={handleSaveSettings}
+        onClose={() => setIsSettingsOpen(false)}
       />
 
       <Toast

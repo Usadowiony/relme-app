@@ -103,7 +103,7 @@ export default function QuizResultPage() {
           {/* Admin/Mentor: Dashboard shortcut */}
           {isPrivileged && (
             <button
-              onClick={() => navigate('/admin/quiz', { replace: true })}
+              onClick={() => navigate('/admin/onboarding', { replace: true })}
               className="mt-6 md:mt-10 inline-flex items-center gap-2 md:gap-3 text-sm md:text-base font-medium text-primary hover:text-primary/80 transition-colors cursor-pointer"
             >
               <LayoutDashboard className="size-4 md:size-6" />

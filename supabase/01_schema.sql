@@ -6,7 +6,7 @@
 --
 -- RULE: any change to the database MUST be reflected in these files in the same
 -- task (update the relevant statement in place, do not append migrations).
--- Last synced with live DB: 2026-11-11 (T5.3)
+-- Last synced with live DB: 2026-12-01 (T7 paths)
 --
 -- Not part of the rebuild: schema backup_t53_20261111 (one-off copy of the quiz
 -- tables taken before the T5.3 migration; no access for anon/authenticated).
@@ -165,8 +165,10 @@ CREATE TABLE public.modules (
   created_by uuid,
   created_at timestamp with time zone NOT NULL DEFAULT now(),
   updated_at timestamp with time zone NOT NULL DEFAULT now(),
-  live_version_id uuid
+  live_version_id uuid,
+  kind text NOT NULL DEFAULT 'lesson'::text
 );
+COMMENT ON COLUMN public.modules.kind IS 'Module format: lesson (knowledge + exercises), knowledge (knowledge only), exercise (exercises only). Drives the icon on the path.';
 COMMENT ON TABLE public.modules IS 'Moduły Wiedzy — metadane modułu i wskaźnik na wersję live (to, co widzą użytkownicy).';
 COMMENT ON COLUMN public.modules.live_version_id IS 'Live version; NULL = never published. Once set it can only be replaced, never cleared.';
 
@@ -220,6 +222,61 @@ COMMENT ON TABLE public.module_poll_votes IS 'Głosy w Sondażu użytkowników (
 COMMENT ON COLUMN public.module_poll_votes.view_id IS 'Id of the poll view in module_versions.flow_data.views.';
 COMMENT ON COLUMN public.module_poll_votes.option_id IS 'Id of the picked option in the view config.options (stable across versions).';
 
+-- Paths (T7): every user has ONE path (user_paths, assigned once from the quiz
+-- result). paths.layout = PUBLISHED layout of chapters/modules, path_drafts =
+-- admin working copy (draft → publish, no numbered versions).
+-- layout: {schema_version: 1, chapters: [{id, title, rows, nodes: [{id, module_id,
+-- row, col 0..2}], edges: [{from, to}]}]}; an edge = "to needs from", always downward.
+CREATE TABLE public.paths (
+  id uuid NOT NULL DEFAULT gen_random_uuid(),
+  slug text NOT NULL,
+  name text NOT NULL,
+  description text,
+  position integer NOT NULL,
+  layout jsonb NOT NULL DEFAULT '{"schema_version": 1, "chapters": []}'::jsonb,
+  published_at timestamp with time zone,
+  published_by uuid,
+  created_at timestamp with time zone NOT NULL DEFAULT now(),
+  CONSTRAINT paths_pkey PRIMARY KEY (id),
+  CONSTRAINT paths_slug_key UNIQUE (slug),
+  CONSTRAINT paths_published_by_fkey FOREIGN KEY (published_by) REFERENCES auth.users(id) ON DELETE SET NULL
+);
+COMMENT ON TABLE public.paths IS 'Ścieżki rozwoju (slug = tag ścieżki z wyniku quizu). layout = opublikowany układ rozdziałów i modułów.';
+COMMENT ON COLUMN public.paths.layout IS 'Published layout: {schema_version: 1, chapters: [{id, title, rows, nodes: [{id, module_id, row, col}], edges: [{from, to}]}]}.';
+
+CREATE TABLE public.path_drafts (
+  path_id uuid NOT NULL,
+  layout jsonb NOT NULL DEFAULT '{"schema_version": 1, "chapters": []}'::jsonb,
+  revision integer NOT NULL DEFAULT 0,
+  updated_by uuid,
+  updated_at timestamp with time zone NOT NULL DEFAULT now(),
+  CONSTRAINT path_drafts_pkey PRIMARY KEY (path_id),
+  CONSTRAINT path_drafts_path_id_fkey FOREIGN KEY (path_id) REFERENCES public.paths(id) ON DELETE CASCADE,
+  CONSTRAINT path_drafts_updated_by_fkey FOREIGN KEY (updated_by) REFERENCES auth.users(id) ON DELETE SET NULL
+);
+COMMENT ON TABLE public.path_drafts IS 'Szkic układu ścieżki (kopia robocza admina, autozapis). Zapis przez save_path_draft_rpc.';
+COMMENT ON COLUMN public.path_drafts.revision IS 'Optimistic lock: incremented on every save; a save with a stale revision is rejected (SQLSTATE RL409).';
+
+CREATE TABLE public.user_paths (
+  user_id uuid NOT NULL,
+  path_id uuid NOT NULL,
+  assigned_at timestamp with time zone NOT NULL DEFAULT now(),
+  CONSTRAINT user_paths_pkey PRIMARY KEY (user_id),
+  CONSTRAINT user_paths_user_id_fkey FOREIGN KEY (user_id) REFERENCES auth.users(id) ON DELETE CASCADE,
+  CONSTRAINT user_paths_path_id_fkey FOREIGN KEY (path_id) REFERENCES public.paths(id) ON DELETE RESTRICT
+);
+COMMENT ON TABLE public.user_paths IS 'Ścieżka użytkownika (jedna). Nadawana raz, automatycznie z wyniku quizu (trigger na quiz_submissions).';
+
+CREATE TABLE public.module_paths (
+  module_id uuid NOT NULL,
+  path_id uuid NOT NULL,
+  CONSTRAINT module_paths_pkey PRIMARY KEY (module_id, path_id),
+  CONSTRAINT module_paths_module_id_fkey FOREIGN KEY (module_id) REFERENCES public.modules(id) ON DELETE CASCADE,
+  CONSTRAINT module_paths_path_id_fkey FOREIGN KEY (path_id) REFERENCES public.paths(id) ON DELETE CASCADE
+);
+COMMENT ON TABLE public.module_paths IS 'Ścieżki, do których moduł wolno dodać. Brak wierszy = moduł uniwersalny (każda ścieżka).';
+CREATE INDEX module_paths_path_id_idx ON public.module_paths USING btree (path_id);
+
 -- ---------- Row Level Security (enabled on every table) ----------
 ALTER TABLE public.profiles           ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.user_roles         ENABLE ROW LEVEL SECURITY;
@@ -240,6 +297,10 @@ ALTER TABLE public.module_drafts      ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.module_versions    ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.module_progress    ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.module_poll_votes  ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.paths              ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.path_drafts        ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.user_paths         ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.module_paths       ENABLE ROW LEVEL SECURITY;
 
 -- ---------- Primary keys ----------
 ALTER TABLE public.answer_tags ADD CONSTRAINT answer_tags_pkey PRIMARY KEY (answer_id, tag_id);
@@ -250,6 +311,7 @@ ALTER TABLE public.module_poll_votes ADD CONSTRAINT module_poll_votes_pkey PRIMA
 ALTER TABLE public.module_progress ADD CONSTRAINT module_progress_pkey PRIMARY KEY (id);
 ALTER TABLE public.module_versions ADD CONSTRAINT module_versions_pkey PRIMARY KEY (id);
 ALTER TABLE public.modules ADD CONSTRAINT modules_pkey PRIMARY KEY (id);
+ALTER TABLE public.modules ADD CONSTRAINT modules_kind_check CHECK (kind IN ('lesson', 'knowledge', 'exercise'));
 ALTER TABLE public.profiles ADD CONSTRAINT profiles_pkey PRIMARY KEY (id);
 ALTER TABLE public.questions ADD CONSTRAINT questions_pkey PRIMARY KEY (id);
 ALTER TABLE public.quiz_paths ADD CONSTRAINT quiz_paths_pkey PRIMARY KEY (id);
@@ -325,6 +387,13 @@ CREATE UNIQUE INDEX quiz_versions_single_live ON public.quiz_versions USING btre
 -- ---------- Required rows ----------
 -- The quiz draft row must exist (save_quiz_draft_rpc only updates it).
 INSERT INTO public.quiz_draft (id) VALUES (true) ON CONFLICT (id) DO NOTHING;
+-- The 3 paths (slug = path tag of the quiz result) and their drafts (T7).
+INSERT INTO public.paths (slug, name, position) VALUES
+  ('poznac-siebie',       'Poznać siebie',       1),
+  ('poznac-kogos',        'Poznać kogoś',        2),
+  ('pielegnowac-relacje', 'Pielęgnować relację', 3)
+ON CONFLICT (slug) DO NOTHING;
+INSERT INTO public.path_drafts (path_id) SELECT id FROM public.paths ON CONFLICT (path_id) DO NOTHING;
 
 -- ---------- Storage ----------
 -- Public bucket for quiz media. (No custom policies exist on storage.objects in the live DB.)

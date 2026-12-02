@@ -1,32 +1,51 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { getModules, createModule, deleteModule } from '../../../api/modules.api'
-import type { ModuleListItem } from '../../../types/modules'
+import { getPaths } from '../../../api/paths.api'
+import type { ModuleListItem, ModuleSettings } from '../../../types/modules'
+import { MODULE_KINDS, MODULE_KIND_LABELS, type ModuleKind, type Path } from '../../../types/paths'
 import { ConfirmDialog } from '../../../components/ui/popups/ConfirmDialog'
+import { MODULE_KIND_COLORS } from '../../../components/admin/moduleKind'
+import { ModuleKindIcon } from '../../../components/admin/ModuleKindIcon'
+import { ModuleSettingsModal } from './components/ModuleSettingsModal'
+
+const NEW_MODULE: ModuleSettings = { title: '', description: null, kind: 'lesson', pathIds: [] }
+
+/** 'all' | 'universal' | path id */
+type PathFilter = string
 
 export function ModulesListPage() {
   const navigate = useNavigate()
   const [modules, setModules] = useState<ModuleListItem[]>([])
+  const [paths, setPaths] = useState<Path[]>([])
   const [toDelete, setToDelete] = useState<ModuleListItem | null>(null)
   const [isLoading, setIsLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
-
-  // --- Create Module State ---
-  const [showCreateForm, setShowCreateForm] = useState(false)
-  const [newTitle, setNewTitle] = useState('')
-  const [newDescription, setNewDescription] = useState('')
-  const [isCreating, setIsCreating] = useState(false)
+  const [isCreateOpen, setIsCreateOpen] = useState(false)
+  const [kindFilter, setKindFilter] = useState<ModuleKind | 'all'>('all')
+  const [pathFilter, setPathFilter] = useState<PathFilter>('all')
 
   useEffect(() => {
     void loadModules()
   }, [])
 
+  const pathNames = useMemo(() => new Map(paths.map(p => [p.id, p.name])), [paths])
+
+  // A path filter shows modules that may be used on that path (universal ones too).
+  const visibleModules = modules.filter(m => {
+    if (kindFilter !== 'all' && m.kind !== kindFilter) return false
+    if (pathFilter === 'universal') return m.path_ids.length === 0
+    if (pathFilter !== 'all') return m.path_ids.length === 0 || m.path_ids.includes(pathFilter)
+    return true
+  })
+
   async function loadModules() {
     setIsLoading(true)
     setError(null)
     try {
-      const data = await getModules()
+      const [data, pathList] = await Promise.all([getModules(), getPaths()])
       setModules(data)
+      setPaths(pathList)
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : 'Nie udało się pobrać modułów.'
       setError(message)
@@ -35,22 +54,11 @@ export function ModulesListPage() {
     }
   }
 
-  async function handleCreate() {
-    if (!newTitle.trim()) return
-
-    setIsCreating(true)
-    try {
-      await createModule(newTitle, newDescription || undefined)
-      setNewTitle('')
-      setNewDescription('')
-      setShowCreateForm(false)
-      await loadModules()
-    } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : 'Nie udało się utworzyć modułu.'
-      setError(message)
-    } finally {
-      setIsCreating(false)
-    }
+  /** Errors are shown inside the modal. */
+  async function handleCreate(settings: ModuleSettings) {
+    const created = await createModule(settings)
+    setIsCreateOpen(false)
+    navigate(`/admin/modules/${created.id}`)
   }
 
   /** Errors are shown inside the confirm dialog. */
@@ -73,10 +81,10 @@ export function ModulesListPage() {
           </p>
         </div>
         <button
-          onClick={() => setShowCreateForm(!showCreateForm)}
+          onClick={() => setIsCreateOpen(true)}
           className="cursor-pointer px-6 py-3 rounded-xl bg-dark text-white font-manrope font-medium text-sm transition-all hover:bg-dark/90 active:scale-[0.98]"
         >
-          {showCreateForm ? 'Anuluj' : '+ Nowy moduł'}
+          + Nowy moduł
         </button>
       </div>
 
@@ -87,45 +95,25 @@ export function ModulesListPage() {
         </div>
       )}
 
-      {/* Create Form */}
-      {showCreateForm && (
-        <div className="mb-8 p-6 rounded-2xl bg-white border border-gray shadow-sm">
-          <h2 className="text-lg font-manrope font-semibold mb-4">Nowy moduł</h2>
-          <div className="flex flex-col gap-4">
-            <div>
-              <label className="block text-sm font-manrope font-medium text-dark/80 mb-1">
-                Tytuł *
-              </label>
-              <input
-                type="text"
-                value={newTitle}
-                onChange={(e) => setNewTitle(e.target.value)}
-                placeholder="Np. Komunikacja w związku"
-                className="w-full px-4 py-3 rounded-xl border border-gray bg-white font-manrope text-sm focus:outline-none focus:ring-2 focus:ring-dark/20 transition-all"
-              />
-            </div>
-            <div>
-              <label className="block text-sm font-manrope font-medium text-dark/80 mb-1">
-                Opis (opcjonalny)
-              </label>
-              <textarea
-                value={newDescription}
-                onChange={(e) => setNewDescription(e.target.value)}
-                placeholder="Krótki opis modułu..."
-                rows={3}
-                className="w-full px-4 py-3 rounded-xl border border-gray bg-white font-manrope text-sm focus:outline-none focus:ring-2 focus:ring-dark/20 transition-all resize-none"
-              />
-            </div>
-            <div className="flex justify-end">
-              <button
-                onClick={() => void handleCreate()}
-                disabled={isCreating || !newTitle.trim()}
-                className="cursor-pointer px-6 py-3 rounded-xl bg-dark text-white font-manrope font-medium text-sm transition-all hover:bg-dark/90 active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed"
-              >
-                {isCreating ? 'Tworzenie...' : 'Utwórz moduł'}
-              </button>
-            </div>
-          </div>
+      {/* Filters */}
+      {!isLoading && modules.length > 0 && (
+        <div className="mb-6 flex flex-wrap items-center gap-x-6 gap-y-3">
+          <FilterGroup
+            label="Typ"
+            value={kindFilter}
+            onChange={v => setKindFilter(v as ModuleKind | 'all')}
+            options={[{ value: 'all', label: 'Wszystkie' }, ...MODULE_KINDS.map(k => ({ value: k, label: MODULE_KIND_LABELS[k] }))]}
+          />
+          <FilterGroup
+            label="Ścieżka"
+            value={pathFilter}
+            onChange={setPathFilter}
+            options={[
+              { value: 'all', label: 'Wszystkie' },
+              { value: 'universal', label: 'Tylko uniwersalne' },
+              ...paths.map(p => ({ value: p.id, label: p.name })),
+            ]}
+          />
         </div>
       )}
 
@@ -144,9 +132,13 @@ export function ModulesListPage() {
         </div>
       )}
 
-      {!isLoading && modules.length > 0 && (
+      {!isLoading && modules.length > 0 && visibleModules.length === 0 && (
+        <p className="py-12 text-center text-sm text-dark/50">Żaden moduł nie pasuje do filtrów.</p>
+      )}
+
+      {!isLoading && visibleModules.length > 0 && (
         <div className="flex flex-col gap-4">
-          {modules.map((mod) => {
+          {visibleModules.map((mod) => {
             const viewCount = mod.draft_view_count
 
             return (
@@ -169,8 +161,26 @@ export function ModulesListPage() {
                       </span>
                     )}
                   </div>
+                  <div className="flex flex-wrap items-center gap-2 mt-1">
+                    <span
+                      className="flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-bold"
+                      style={{ backgroundColor: `${MODULE_KIND_COLORS[mod.kind]}1A`, color: MODULE_KIND_COLORS[mod.kind] }}
+                    >
+                      <ModuleKindIcon kind={mod.kind} className="size-3.5" />
+                      {MODULE_KIND_LABELS[mod.kind]}
+                    </span>
+                    {mod.path_ids.length === 0 ? (
+                      <span className="rounded-full bg-neutral border border-gray px-2.5 py-1 text-[11px] font-semibold text-dark/60">Uniwersalny</span>
+                    ) : (
+                      mod.path_ids.map(id => (
+                        <span key={id} className="rounded-full bg-neutral border border-gray px-2.5 py-1 text-[11px] font-semibold text-dark/60">
+                          {pathNames.get(id) ?? 'Ścieżka'}
+                        </span>
+                      ))
+                    )}
+                  </div>
                   {mod.live_version && (
-                    <p className="text-xs text-dark/50 truncate">Wersja live: {mod.live_version.name}</p>
+                    <p className="text-xs text-dark/50 truncate mt-1">Wersja live: {mod.live_version.name}</p>
                   )}
                   {mod.description && (
                     <p className="text-sm text-dark/60 truncate">{mod.description}</p>
@@ -207,6 +217,15 @@ export function ModulesListPage() {
         </div>
       )}
 
+      <ModuleSettingsModal
+        isOpen={isCreateOpen}
+        mode="create"
+        initial={NEW_MODULE}
+        paths={paths}
+        onSubmit={handleCreate}
+        onClose={() => setIsCreateOpen(false)}
+      />
+
       <ConfirmDialog
         open={toDelete !== null}
         tone="danger"
@@ -214,12 +233,40 @@ export function ModulesListPage() {
         description={<>Moduł <b>„{toDelete?.title}”</b> zostanie trwale usunięty.</>}
         consequences={[
           'Usunięty zostanie szkic i wszystkie zapisane wersje tego modułu.',
+          'Jeśli moduł leży w szkicu którejś ścieżki, trzeba go będzie stamtąd usunąć przed publikacją ścieżki.',
           'Tej operacji nie można cofnąć.',
         ]}
         confirmLabel="Tak, usuń moduł"
         onConfirm={() => (toDelete ? handleDelete(toDelete.id) : undefined)}
         onCancel={() => setToDelete(null)}
       />
+    </div>
+  )
+}
+
+type FilterOption = { value: string; label: string }
+
+function FilterGroup({ label, value, onChange, options }: {
+  label: string
+  value: string
+  onChange: (value: string) => void
+  options: FilterOption[]
+}) {
+  return (
+    <div className="flex flex-wrap items-center gap-2">
+      <span className="text-[11px] font-bold uppercase tracking-widest text-dark/50">{label}</span>
+      {options.map(o => (
+        <button
+          key={o.value}
+          type="button"
+          onClick={() => onChange(o.value)}
+          className={`rounded-full px-3 py-1.5 text-[12px] font-semibold transition-colors cursor-pointer ${
+            o.value === value ? 'bg-dark text-white' : 'bg-white border border-gray text-dark/70 hover:border-dark/30'
+          }`}
+        >
+          {o.label}
+        </button>
+      ))}
     </div>
   )
 }

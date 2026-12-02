@@ -8,6 +8,8 @@
 // This file is the data contract shared with the mobile player — keep it
 // free of UI concerns.
 
+import type { ModuleKind, Path } from './paths'
+
 // --- Block Type Registry ---
 // Add a new block: extend BlockType + BlockConfigMap, then register it in
 // utils/moduleFlow.ts (defaults + validation) and in the admin block registry.
@@ -368,6 +370,7 @@ export type Module = {
   id: string
   title: string
   description: string | null
+  kind: ModuleKind // T7: lesson | knowledge | exercise
   cover_media_id: string | null
   live_version_id: string | null // null = never published
   created_by: string | null
@@ -416,9 +419,24 @@ export type ModuleProgress = {
 export type ModuleListItem = Module & {
   draft_view_count: number
   live_version: Pick<ModuleVersion, 'id' | 'version_number' | 'name'> | null
+  /** Paths the module may be placed on (module_paths); empty = universal. */
+  path_ids: string[]
 }
 
 export type ModuleEditorData = {
   module: Module
   draft: ModuleDraft
+  /** Paths the module may be placed on; empty = universal. */
+  pathIds: string[]
+  /** All paths (for "Ustawienia modułu"). */
+  paths: Path[]
+}
+
+/** Metadata edited in "Ustawienia modułu" (create + edit). */
+export type ModuleSettings = {
+  title: string
+  description: string | null
+  kind: ModuleKind
+  /** Empty = universal (any path). */
+  pathIds: string[]
 }
