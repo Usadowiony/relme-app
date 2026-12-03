@@ -25,6 +25,8 @@ import { QuizManagementPage } from './pages/admin/quiz/QuizManagementPage'
 import { ModulesListPage } from './pages/admin/modules/ModulesListPage'
 import { ModuleEditorPage } from './pages/admin/modules/ModuleEditorPage'
 import { PathsPage } from './pages/admin/paths/PathsPage'
+import { NotebooksPage } from './pages/admin/notebooks/NotebooksPage'
+import { NotebookDetailPage } from './pages/admin/notebooks/NotebookDetailPage'
 
 // =============================================
 // TYPY LEJKA AUTORYZACJI
@@ -279,6 +281,8 @@ export const router = createBrowserRouter([
           { path: '/admin/modules/:moduleId', loader: moduleEditorLoader, element: <ModuleEditorPage /> },
           { path: '/admin/paths', loader: pathEditorLoader, element: <PathsPage /> },
           { path: '/admin/paths/:slug', loader: pathEditorLoader, element: <PathsPage /> },
+          { path: '/admin/notebooks', loader: adminLoader, element: <NotebooksPage /> },
+          { path: '/admin/notebooks/:notebookId', loader: adminLoader, element: <NotebookDetailPage /> },
 
           // --- Catch-all ---
           { path: '*', loader: dashboardLoader, element: <NotFoundPage /> },

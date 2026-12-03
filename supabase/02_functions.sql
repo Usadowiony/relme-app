@@ -5,7 +5,7 @@
 -- Includes triggers on auth.users (new-user bootstrap) and the DDL event trigger
 -- that auto-enables RLS on new public tables.
 -- RULE: update in place whenever a function/trigger changes in the live DB.
--- Last synced with live DB: 2026-12-01 (T7 paths)
+-- Last synced with live DB: 2026-12-02 (T8.1 rozwój: zeszyty, wiśnia)
 -- =============================================================================
 
 -- ---------- Role helper (used by all admin policies) ----------
@@ -1161,6 +1161,405 @@ BEGIN
 END;
 $function$;
 
+-- ---------- Rozwój (T8.1): zeszyty, strony, wiśnia ----------
+-- Odkrycia stron i etap wiśni zapisuje baza (trigger na module_progress + leniwa
+-- synchronizacja w get_my_shelf). Decyzje: relme-memory/plan-rozwoj.md.
+
+CREATE OR REPLACE FUNCTION public.touch_updated_at()
+ RETURNS trigger LANGUAGE plpgsql SET search_path TO 'public'
+AS $function$
+BEGIN
+  NEW.updated_at := now();
+  RETURN NEW;
+END;
+$function$;
+
+-- ---------- Funkcje pomocnicze (wewnętrzne) ----------
+
+-- Moduły opublikowanego układu ścieżki z kolejnością (rozdział, rząd, kolumna).
+CREATE OR REPLACE FUNCTION public.path_module_positions(p_path_id uuid)
+ RETURNS TABLE(module_id uuid, ord integer)
+ LANGUAGE sql STABLE SET search_path TO 'public'
+AS $function$
+  SELECT (n->>'module_id')::uuid,
+         row_number() OVER (ORDER BY c.ord, (n->>'row')::integer, (n->>'col')::integer)::integer
+    FROM public.paths p
+    CROSS JOIN LATERAL jsonb_array_elements(p.layout->'chapters') WITH ORDINALITY AS c(ch, ord)
+    CROSS JOIN LATERAL jsonb_array_elements(c.ch->'nodes') AS n
+   WHERE p.id = p_path_id;
+$function$;
+
+CREATE OR REPLACE FUNCTION public.growth_stage(p_done integer, p_total integer)
+ RETURNS integer LANGUAGE sql IMMUTABLE
+AS $function$
+  SELECT CASE WHEN p_total <= 0 THEN 1
+              ELSE LEAST(9, floor(p_done::numeric / p_total * 8)::integer + 1) END;
+$function$;
+
+-- Synchronizacja odkryć i etapu (idempotentna). Odkrywa strony za WSZYSTKIE
+-- ukończone moduły ścieżki, więc łapie też nagrody dodane później w panelu.
+-- Tylko strony opublikowane: szkic odkryje się dopiero po publikacji (z datą
+-- tej chwili, więc trafi na koniec odkrytych jako „nowa”).
+-- p_backfill = true: unlocked_at = data ukończenia modułu (migracja istniejących kont).
+CREATE OR REPLACE FUNCTION public.sync_user_growth(p_user_id uuid, p_backfill boolean DEFAULT false)
+ RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path TO 'public'
+AS $function$
+DECLARE
+  v_path uuid;
+  v_total integer;
+  v_done integer;
+  v_stage integer;
+BEGIN
+  SELECT path_id INTO v_path FROM public.user_paths WHERE user_id = p_user_id;
+  IF v_path IS NULL THEN
+    RETURN;
+  END IF;
+
+  INSERT INTO public.user_page_unlocks (user_id, page_id, module_id, unlocked_at)
+  SELECT DISTINCT ON (m.page_id)
+         p_user_id, m.page_id, m.module_id,
+         CASE WHEN p_backfill THEN mp.completed_at ELSE now() END
+    FROM public.path_module_positions(v_path) pos
+    JOIN public.module_progress mp
+      ON mp.module_id = pos.module_id AND mp.user_id = p_user_id AND mp.completed_at IS NOT NULL
+    JOIN public.notebook_page_modules m ON m.module_id = pos.module_id
+    JOIN public.notebook_pages pg ON pg.id = m.page_id AND pg.is_published
+    JOIN public.notebook_paths nb ON nb.notebook_id = pg.notebook_id AND nb.path_id = v_path
+   ORDER BY m.page_id, mp.completed_at
+  ON CONFLICT (user_id, page_id) DO NOTHING;
+
+  SELECT count(*), count(mp.completed_at)
+    INTO v_total, v_done
+    FROM public.path_module_positions(v_path) pos
+    LEFT JOIN public.module_progress mp ON mp.module_id = pos.module_id AND mp.user_id = p_user_id;
+  v_stage := public.growth_stage(v_done, v_total);
+
+  INSERT INTO public.user_growth (user_id, max_stage)
+  VALUES (p_user_id, v_stage)
+  ON CONFLICT (user_id) DO UPDATE
+    SET max_stage = GREATEST(public.user_growth.max_stage, EXCLUDED.max_stage),
+        updated_at = now()
+    WHERE EXCLUDED.max_stage > public.user_growth.max_stage;
+END;
+$function$;
+
+-- Wszystkie strony widoczne dla użytkownika: osiągalne na jego ścieżce
+-- (opublikowane) + już odkryte (opublikowane, nawet jeśli dziś nieosiągalne).
+CREATE OR REPLACE FUNCTION public.user_notebook_pages(p_user_id uuid)
+ RETURNS TABLE(notebook_id uuid, page_id uuid, path_ord integer, unlocked_at timestamp with time zone, seen_at timestamp with time zone, source_module_id uuid)
+ LANGUAGE sql STABLE SECURITY DEFINER SET search_path TO 'public'
+AS $function$
+  WITH up AS (
+    SELECT path_id FROM public.user_paths WHERE user_id = p_user_id
+  ), pos AS (
+    SELECT x.module_id, x.ord FROM up CROSS JOIN LATERAL public.path_module_positions(up.path_id) x
+  ), reach AS (
+    SELECT pg.notebook_id, pg.id AS page_id, min(pos.ord)::integer AS ord
+      FROM public.notebook_pages pg
+      JOIN public.notebook_paths nb ON nb.notebook_id = pg.notebook_id
+      JOIN up ON up.path_id = nb.path_id
+      JOIN public.notebook_page_modules m ON m.page_id = pg.id
+      JOIN pos ON pos.module_id = m.module_id
+     WHERE pg.is_published
+     GROUP BY pg.notebook_id, pg.id
+  ), unl AS (
+    SELECT pg.notebook_id, u.page_id, u.unlocked_at, u.seen_at, u.module_id
+      FROM public.user_page_unlocks u
+      JOIN public.notebook_pages pg ON pg.id = u.page_id
+     WHERE u.user_id = p_user_id AND pg.is_published
+  )
+  SELECT COALESCE(r.notebook_id, u.notebook_id), COALESCE(r.page_id, u.page_id),
+         r.ord, u.unlocked_at, u.seen_at, u.module_id
+    FROM reach r
+    FULL JOIN unl u ON u.page_id = r.page_id;
+$function$;
+
+-- ---------- Triggery ----------
+
+-- Ukończenie modułu → odkrycia + etap. Błąd synchronizacji NIE może zablokować
+-- zapisu postępu (leniwa synchronizacja w get_my_shelf go naprawi).
+CREATE OR REPLACE FUNCTION public.module_progress_growth_sync()
+ RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path TO 'public'
+AS $function$
+BEGIN
+  IF NEW.completed_at IS NOT NULL AND (TG_OP = 'INSERT' OR OLD.completed_at IS NULL) THEN
+    BEGIN
+      PERFORM public.sync_user_growth(NEW.user_id, false);
+    EXCEPTION WHEN OTHERS THEN
+      RAISE WARNING 'module_progress_growth_sync: % (%)', SQLERRM, SQLSTATE;
+    END;
+  END IF;
+  RETURN NEW;
+END;
+$function$;
+
+CREATE OR REPLACE FUNCTION public.notebook_paths_limit()
+ RETURNS trigger LANGUAGE plpgsql SET search_path TO 'public'
+AS $function$
+BEGIN
+  IF (SELECT count(*) FROM public.notebook_paths WHERE path_id = NEW.path_id) >= 6 THEN
+    RAISE EXCEPTION 'Ta ścieżka ma już 6 zeszytów (maksimum).';
+  END IF;
+  RETURN NEW;
+END;
+$function$;
+-- ---------- RPC: aplikacja mobilna ----------
+
+-- Półka użytkownika: etap wiśni + zeszyty z licznikami.
+-- Zwraca: {stage, modules_done, modules_total, next_stage_in (null na 9), has_new,
+--          notebooks: [{id, name, color_key, total_pages, unlocked_pages, new_pages}]}
+CREATE OR REPLACE FUNCTION public.get_my_shelf()
+ RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path TO 'public'
+AS $function$
+DECLARE
+  v_uid uuid := auth.uid();
+  v_path uuid;
+  v_total integer := 0;
+  v_done integer := 0;
+  v_stage integer;
+  v_next integer;
+  v_notebooks jsonb;
+BEGIN
+  IF v_uid IS NULL THEN
+    RAISE EXCEPTION 'Brak zalogowanego użytkownika.';
+  END IF;
+
+  PERFORM public.sync_user_growth(v_uid, false);
+
+  SELECT path_id INTO v_path FROM public.user_paths WHERE user_id = v_uid;
+  IF v_path IS NOT NULL THEN
+    SELECT count(*), count(mp.completed_at)
+      INTO v_total, v_done
+      FROM public.path_module_positions(v_path) pos
+      LEFT JOIN public.module_progress mp ON mp.module_id = pos.module_id AND mp.user_id = v_uid;
+  END IF;
+
+  SELECT max_stage INTO v_stage FROM public.user_growth WHERE user_id = v_uid;
+  v_stage := COALESCE(v_stage, 1);
+  IF v_stage < 9 AND v_total > 0 THEN
+    v_next := GREATEST(1, ceil(v_stage * v_total / 8.0)::integer - v_done);
+  END IF;
+
+  SELECT COALESCE(jsonb_agg(jsonb_build_object(
+           'id', n.id, 'name', n.name, 'color_key', n.color_key,
+           'total_pages', s.total, 'unlocked_pages', s.unlocked, 'new_pages', s.new_pages)
+           ORDER BY n.position, n.created_at), '[]'::jsonb)
+    INTO v_notebooks
+    FROM (
+      SELECT p.notebook_id,
+             count(*)::integer AS total,
+             count(p.unlocked_at)::integer AS unlocked,
+             count(*) FILTER (WHERE p.unlocked_at IS NOT NULL AND p.seen_at IS NULL)::integer AS new_pages
+        FROM public.user_notebook_pages(v_uid) p
+       GROUP BY p.notebook_id
+    ) s
+    JOIN public.notebooks n ON n.id = s.notebook_id;
+
+  RETURN jsonb_build_object(
+    'stage', v_stage,
+    'modules_done', v_done,
+    'modules_total', v_total,
+    'next_stage_in', v_next,
+    'has_new', EXISTS (SELECT 1 FROM jsonb_array_elements(v_notebooks) e WHERE (e->>'new_pages')::integer > 0),
+    'notebooks', v_notebooks
+  );
+END;
+$function$;
+
+-- Spis stron zeszytu. Odkryte: w kolejności odkrycia; zakryte: za nimi wg
+-- miejsca modułu na ścieżce. Zakryte strony NIE zdradzają tytułu ani treści.
+-- Zwraca: {id, name, color_key, pages: [{no, unlocked: false} |
+--          {no, unlocked: true, id, title, body, module_title, is_new}]}
+CREATE OR REPLACE FUNCTION public.get_my_notebook(p_notebook_id uuid)
+ RETURNS jsonb LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path TO 'public'
+AS $function$
+DECLARE
+  v_uid uuid := auth.uid();
+  v_pages jsonb;
+  v_nb public.notebooks%ROWTYPE;
+BEGIN
+  IF v_uid IS NULL THEN
+    RAISE EXCEPTION 'Brak zalogowanego użytkownika.';
+  END IF;
+
+  SELECT jsonb_agg(
+           CASE WHEN p.unlocked_at IS NULL
+             THEN jsonb_build_object('no', p.no, 'unlocked', false)
+             ELSE jsonb_build_object('no', p.no, 'unlocked', true, 'id', pg.id,
+                    'title', pg.title, 'body', pg.body, 'module_title', m.title,
+                    'is_new', p.seen_at IS NULL)
+           END ORDER BY p.no)
+    INTO v_pages
+    FROM (
+      SELECT x.*, row_number() OVER (
+               ORDER BY x.unlocked_at IS NULL, x.unlocked_at, x.path_ord NULLS LAST, x.page_id)::integer AS no
+        FROM public.user_notebook_pages(v_uid) x
+       WHERE x.notebook_id = p_notebook_id
+    ) p
+    JOIN public.notebook_pages pg ON pg.id = p.page_id
+    LEFT JOIN public.modules m ON m.id = p.source_module_id;
+
+  IF v_pages IS NULL THEN
+    RAISE EXCEPTION 'Ten zeszyt jest niedostępny.';
+  END IF;
+
+  SELECT * INTO v_nb FROM public.notebooks WHERE id = p_notebook_id;
+  RETURN jsonb_build_object('id', v_nb.id, 'name', v_nb.name, 'color_key', v_nb.color_key, 'pages', v_pages);
+END;
+$function$;
+
+-- Strona przeczytana: znika znaczek „nowa”.
+CREATE OR REPLACE FUNCTION public.mark_notebook_page_seen(p_page_id uuid)
+ RETURNS void LANGUAGE sql SECURITY DEFINER SET search_path TO 'public'
+AS $function$
+  UPDATE public.user_page_unlocks
+     SET seen_at = now()
+   WHERE user_id = auth.uid() AND page_id = p_page_id AND seen_at IS NULL;
+$function$;
+
+-- Ekran końca modułu: czy pokazać gratulacje za nowy etap? Jeśli tak, zwraca
+-- {from_stage, to_stage, modules_done} i oznacza etap jako pokazany; inaczej NULL.
+CREATE OR REPLACE FUNCTION public.claim_growth_celebration()
+ RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path TO 'public'
+AS $function$
+DECLARE
+  v_uid uuid := auth.uid();
+  v_row public.user_growth%ROWTYPE;
+  v_done integer;
+BEGIN
+  IF v_uid IS NULL THEN
+    RAISE EXCEPTION 'Brak zalogowanego użytkownika.';
+  END IF;
+
+  PERFORM public.sync_user_growth(v_uid, false);
+
+  SELECT * INTO v_row FROM public.user_growth WHERE user_id = v_uid FOR UPDATE;
+  IF NOT FOUND OR v_row.max_stage <= v_row.celebrated_stage THEN
+    RETURN NULL;
+  END IF;
+
+  UPDATE public.user_growth SET celebrated_stage = v_row.max_stage, updated_at = now()
+   WHERE user_id = v_uid;
+
+  SELECT count(*) INTO v_done
+    FROM public.module_progress mp
+    JOIN public.user_paths up ON up.user_id = mp.user_id
+    JOIN public.path_module_positions(up.path_id) pos ON pos.module_id = mp.module_id
+   WHERE mp.user_id = v_uid AND mp.completed_at IS NOT NULL;
+
+  RETURN jsonb_build_object('from_stage', v_row.celebrated_stage, 'to_stage', v_row.max_stage, 'modules_done', v_done);
+END;
+$function$;
+
+-- ---------- RPC: panel admina ----------
+
+-- Stan półek: dla każdej ścieżki jej zeszyty i liczba stron na tej ścieżce.
+-- Zwraca: [{path_id, path_name, notebooks: [{id, name, color_key, pages, published_pages}]}]
+-- Ostrzeżenia (3–6 zeszytów, min. 6 stron) liczy panel.
+CREATE OR REPLACE FUNCTION public.get_notebook_shelf_status()
+ RETURNS jsonb LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path TO 'public'
+AS $function$
+DECLARE
+  v_result jsonb;
+BEGIN
+  IF NOT public.has_role('admin') THEN
+    RAISE EXCEPTION 'Brak uprawnień administratora.';
+  END IF;
+
+  SELECT COALESCE(jsonb_agg(jsonb_build_object(
+           'path_id', p.id, 'path_name', p.name,
+           'notebooks', COALESCE((
+             SELECT jsonb_agg(jsonb_build_object(
+                      'id', n.id, 'name', n.name, 'color_key', n.color_key,
+                      'pages', (
+                        SELECT count(DISTINCT pg.id)
+                          FROM public.notebook_pages pg
+                          JOIN public.notebook_page_modules m ON m.page_id = pg.id
+                          JOIN public.path_module_positions(p.id) pos ON pos.module_id = m.module_id
+                         WHERE pg.notebook_id = n.id),
+                      'published_pages', (
+                        SELECT count(DISTINCT pg.id)
+                          FROM public.notebook_pages pg
+                          JOIN public.notebook_page_modules m ON m.page_id = pg.id
+                          JOIN public.path_module_positions(p.id) pos ON pos.module_id = m.module_id
+                         WHERE pg.notebook_id = n.id AND pg.is_published))
+                      ORDER BY n.position, n.created_at)
+               FROM public.notebook_paths nb
+               JOIN public.notebooks n ON n.id = nb.notebook_id
+              WHERE nb.path_id = p.id), '[]'::jsonb))
+           ORDER BY p.position), '[]'::jsonb)
+    INTO v_result
+    FROM public.paths p;
+
+  RETURN v_result;
+END;
+$function$;
+
+-- Numery stron zeszytu na każdej jego ścieżce (wg najwcześniejszego modułu-nagrody
+-- w opublikowanym układzie). Liczone wśród WSZYSTKICH stron (także szkiców), żeby
+-- admin widział docelowe miejsce. Strona bez modułu na ścieżce = brak wiersza.
+CREATE OR REPLACE FUNCTION public.get_notebook_page_positions(p_notebook_id uuid)
+ RETURNS TABLE(page_id uuid, path_id uuid, page_no integer, module_id uuid)
+ LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path TO 'public'
+AS $function$
+BEGIN
+  IF NOT public.has_role('admin') THEN
+    RAISE EXCEPTION 'Brak uprawnień administratora.';
+  END IF;
+
+  RETURN QUERY
+  WITH firsts AS (
+    SELECT DISTINCT ON (pg.id, nb.path_id) pg.id AS pid, nb.path_id AS pth, pos.ord, m.module_id AS mid
+      FROM public.notebook_pages pg
+      JOIN public.notebook_paths nb ON nb.notebook_id = pg.notebook_id
+      JOIN public.notebook_page_modules m ON m.page_id = pg.id
+      JOIN LATERAL public.path_module_positions(nb.path_id) pos ON pos.module_id = m.module_id
+     WHERE pg.notebook_id = p_notebook_id
+     ORDER BY pg.id, nb.path_id, pos.ord
+  )
+  SELECT f.pid, f.pth, row_number() OVER (PARTITION BY f.pth ORDER BY f.ord)::integer, f.mid
+    FROM firsts f;
+END;
+$function$;
+
+-- Nowa kolejność zeszytów na półce (tablica id od góry).
+CREATE OR REPLACE FUNCTION public.reorder_notebooks(p_ids uuid[])
+ RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path TO 'public'
+AS $function$
+BEGIN
+  IF NOT public.has_role('admin') THEN
+    RAISE EXCEPTION 'Brak uprawnień administratora.';
+  END IF;
+
+  UPDATE public.notebooks n
+     SET position = x.idx
+    FROM unnest(p_ids) WITH ORDINALITY AS x(id, idx)
+   WHERE n.id = x.id;
+END;
+$function$;
+
+-- ---------- Uprawnienia do funkcji ----------
+-- Wewnętrzne: nikt z zewnątrz (sync dla cudzego user_id, odczyt cudzych stron).
+REVOKE EXECUTE ON FUNCTION public.sync_user_growth(uuid, boolean) FROM PUBLIC, anon, authenticated;
+REVOKE EXECUTE ON FUNCTION public.user_notebook_pages(uuid) FROM PUBLIC, anon, authenticated;
+REVOKE EXECUTE ON FUNCTION public.path_module_positions(uuid) FROM PUBLIC, anon;
+
+REVOKE EXECUTE ON FUNCTION public.get_my_shelf() FROM PUBLIC, anon;
+REVOKE EXECUTE ON FUNCTION public.get_my_notebook(uuid) FROM PUBLIC, anon;
+REVOKE EXECUTE ON FUNCTION public.mark_notebook_page_seen(uuid) FROM PUBLIC, anon;
+REVOKE EXECUTE ON FUNCTION public.claim_growth_celebration() FROM PUBLIC, anon;
+REVOKE EXECUTE ON FUNCTION public.get_notebook_shelf_status() FROM PUBLIC, anon;
+REVOKE EXECUTE ON FUNCTION public.get_notebook_page_positions(uuid) FROM PUBLIC, anon;
+REVOKE EXECUTE ON FUNCTION public.reorder_notebooks(uuid[]) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.path_module_positions(uuid) TO authenticated;
+GRANT EXECUTE ON FUNCTION public.get_my_shelf() TO authenticated;
+GRANT EXECUTE ON FUNCTION public.get_my_notebook(uuid) TO authenticated;
+GRANT EXECUTE ON FUNCTION public.mark_notebook_page_seen(uuid) TO authenticated;
+GRANT EXECUTE ON FUNCTION public.claim_growth_celebration() TO authenticated;
+GRANT EXECUTE ON FUNCTION public.get_notebook_shelf_status() TO authenticated;
+GRANT EXECUTE ON FUNCTION public.get_notebook_page_positions(uuid) TO authenticated;
+GRANT EXECUTE ON FUNCTION public.reorder_notebooks(uuid[]) TO authenticated;
+
 -- ---------- Triggers ----------
 CREATE TRIGGER set_profiles_updated_at BEFORE UPDATE ON public.profiles FOR EACH ROW EXECUTE FUNCTION set_profile_updated_at();
 CREATE TRIGGER on_auth_user_created AFTER INSERT ON auth.users FOR EACH ROW EXECUTE FUNCTION handle_new_user_profile();
@@ -1171,3 +1570,7 @@ CREATE TRIGGER modules_delete_guard BEFORE DELETE ON public.modules FOR EACH ROW
 CREATE TRIGGER modules_create_draft AFTER INSERT ON public.modules FOR EACH ROW EXECUTE FUNCTION public.modules_create_draft();
 CREATE TRIGGER quiz_versions_guard BEFORE UPDATE OR DELETE ON public.quiz_versions FOR EACH ROW EXECUTE FUNCTION public.quiz_versions_guard();
 CREATE TRIGGER quiz_submissions_assign_path AFTER INSERT OR UPDATE OF computed_result ON public.quiz_submissions FOR EACH ROW EXECUTE FUNCTION public.assign_user_path_from_result();
+CREATE TRIGGER module_progress_growth_sync AFTER INSERT OR UPDATE OF completed_at ON public.module_progress FOR EACH ROW EXECUTE FUNCTION public.module_progress_growth_sync();
+CREATE TRIGGER notebook_paths_limit BEFORE INSERT ON public.notebook_paths FOR EACH ROW EXECUTE FUNCTION public.notebook_paths_limit();
+CREATE TRIGGER notebooks_touch_updated_at BEFORE UPDATE ON public.notebooks FOR EACH ROW EXECUTE FUNCTION public.touch_updated_at();
+CREATE TRIGGER notebook_pages_touch_updated_at BEFORE UPDATE ON public.notebook_pages FOR EACH ROW EXECUTE FUNCTION public.touch_updated_at();

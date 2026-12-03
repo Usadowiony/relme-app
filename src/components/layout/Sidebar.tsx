@@ -3,6 +3,7 @@ import {
   List,
   LayoutGrid,
   Route,
+  BookOpen,
   BarChart,
   Settings,
   Flag,
@@ -34,6 +35,7 @@ const NAV_ITEMS: NavItem[] = [
   { label: 'Onboarding', icon: List, path: '/admin/onboarding', roles: ['admin'] },
   { label: 'Moduły', icon: LayoutGrid, path: '/admin/modules', roles: ['admin'] },
   { label: 'Ścieżki', icon: Route, path: '/admin/paths', roles: ['admin'] },
+  { label: 'Zeszyty', icon: BookOpen, path: '/admin/notebooks', roles: ['admin'] },
   { label: 'Analityka', icon: BarChart, path: '/analytics', roles: ['admin'] },
 ]
 

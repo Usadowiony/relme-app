@@ -1,10 +1,11 @@
-import { useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { PointerEvent, RefObject } from 'react'
 import { Link, useLoaderData } from 'react-router-dom'
 import { Reorder, useDragControls } from 'framer-motion'
 import {
   ChevronRight,
   CircleAlert,
+  Gift,
   GitBranch,
   GripVertical,
   Pencil,
@@ -26,6 +27,8 @@ import { updateModuleSettings } from '../../../api/modules.api'
 import { MODULE_KIND_COLORS } from '../../../components/admin/moduleKind'
 import { ModuleKindIcon } from '../../../components/admin/ModuleKindIcon'
 import { ModuleSettingsModal } from './components/ModuleSettingsModal'
+import { ModuleRewardModal } from './components/ModuleRewardModal'
+import { getModuleRewardPages } from '../../../api/notebooks.api'
 import { createDefaultConfig, flowsEqual, validateView } from '../../../utils/moduleFlow'
 import { Toast } from '../../../components/ui/popups/Toast'
 import { DraftConflictNotice, SaveIndicator } from '../../../components/admin/DraftStatus'
@@ -64,6 +67,16 @@ function ModuleEditor({ data }: { data: ModuleEditorData }) {
     setPathIds(next.pathIds)
     setIsSettingsOpen(false)
   }
+
+  // "Nagroda": notebook pages unlocked by completing this module.
+  const [isRewardOpen, setIsRewardOpen] = useState(false)
+  const [rewardCount, setRewardCount] = useState<number | null>(null)
+  const handleRewardCount = useCallback((count: number) => setRewardCount(count), [])
+  useEffect(() => {
+    getModuleRewardPages(module.id)
+      .then(pages => setRewardCount(pages.length))
+      .catch((err: unknown) => console.warn('[ModuleEditor] rewards load failed:', err))
+  }, [module.id])
 
   // The draft is always editable; users only ever see the live version.
   const { flow, addView, updateViewConfig, removeView, reorderViews, replaceFlow } = useModuleFlow(draft.flow_data)
@@ -173,6 +186,23 @@ function ModuleEditor({ data }: { data: ModuleEditorData }) {
           </button>
           <button
             type="button"
+            onClick={() => setIsRewardOpen(true)}
+            title="Strony w zeszytach, które odkrywa ukończenie tego modułu"
+            className="flex items-center gap-2 px-5 py-2.5 rounded-full border border-dark/20 text-[13px] font-semibold text-dark hover:bg-neutral cursor-pointer"
+          >
+            <Gift className="size-4" /> Nagroda
+            {rewardCount !== null && (
+              <span
+                className={`flex min-w-5 h-5 items-center justify-center rounded-full px-1.5 text-[11px] font-bold ${
+                  rewardCount > 0 ? 'bg-dark text-white' : 'bg-amber-100 text-amber-800'
+                }`}
+              >
+                {rewardCount}
+              </span>
+            )}
+          </button>
+          <button
+            type="button"
             disabled
             title="Podgląd będzie dostępny razem z odtwarzaczem modułów"
             className="flex items-center gap-2 px-5 py-2.5 rounded-full border border-dark/20 text-[13px] font-semibold text-dark/40 cursor-not-allowed"
@@ -259,6 +289,14 @@ function ModuleEditor({ data }: { data: ModuleEditorData }) {
         paths={paths}
         onSubmit={handleSaveSettings}
         onClose={() => setIsSettingsOpen(false)}
+      />
+
+      <ModuleRewardModal
+        isOpen={isRewardOpen}
+        module={{ id: module.id, title: module.title }}
+        paths={paths}
+        onClose={() => setIsRewardOpen(false)}
+        onCountChange={handleRewardCount}
       />
 
       <Toast

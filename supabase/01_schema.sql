@@ -6,7 +6,7 @@
 --
 -- RULE: any change to the database MUST be reflected in these files in the same
 -- task (update the relevant statement in place, do not append migrations).
--- Last synced with live DB: 2026-12-01 (T7 paths)
+-- Last synced with live DB: 2026-12-02 (T8.1 rozwój: zeszyty, wiśnia)
 --
 -- Not part of the rebuild: schema backup_t53_20261111 (one-off copy of the quiz
 -- tables taken before the T5.3 migration; no access for anon/authenticated).
@@ -277,6 +277,88 @@ CREATE TABLE public.module_paths (
 COMMENT ON TABLE public.module_paths IS 'Ścieżki, do których moduł wolno dodać. Brak wierszy = moduł uniwersalny (każda ścieżka).';
 CREATE INDEX module_paths_path_id_idx ON public.module_paths USING btree (path_id);
 
+-- Rozwój (T8.1): zeszyty działów i ich strony (treść z panelu) + stan użytkownika
+-- (odkryte strony, etap wiśni). Użytkownik czyta treść wyłącznie przez RPC (02).
+CREATE TABLE public.notebooks (
+  id uuid NOT NULL DEFAULT gen_random_uuid(),
+  name text NOT NULL,
+  color_key text NOT NULL,
+  position integer NOT NULL DEFAULT 0,
+  created_at timestamp with time zone NOT NULL DEFAULT now(),
+  updated_at timestamp with time zone NOT NULL DEFAULT now(),
+  CONSTRAINT notebooks_pkey PRIMARY KEY (id),
+  CONSTRAINT notebooks_name_check CHECK (btrim(name) <> '' AND char_length(name) <= 40),
+  CONSTRAINT notebooks_color_key_check CHECK (color_key IN
+    ('coral', 'teal', 'blue', 'berry', 'amber', 'moss', 'plum', 'pink'))
+);
+COMMENT ON TABLE public.notebooks IS 'Zeszyty działów (Rozwój). Kolejność na półce: position (globalna, wspólna dla ścieżek).';
+COMMENT ON COLUMN public.notebooks.color_key IS 'Klucz koloru z palety; mapa klucz → hex (kolor + krawędź) jest w aplikacji mobilnej i panelu.';
+
+CREATE TABLE public.notebook_paths (
+  notebook_id uuid NOT NULL,
+  path_id uuid NOT NULL,
+  CONSTRAINT notebook_paths_pkey PRIMARY KEY (notebook_id, path_id),
+  CONSTRAINT notebook_paths_notebook_id_fkey FOREIGN KEY (notebook_id) REFERENCES public.notebooks(id) ON DELETE CASCADE,
+  CONSTRAINT notebook_paths_path_id_fkey FOREIGN KEY (path_id) REFERENCES public.paths(id) ON DELETE CASCADE
+);
+COMMENT ON TABLE public.notebook_paths IS 'Na których ścieżkach stoi zeszyt (max 6 zeszytów na ścieżkę – trigger notebook_paths_limit).';
+CREATE INDEX notebook_paths_path_id_idx ON public.notebook_paths USING btree (path_id);
+
+CREATE TABLE public.notebook_pages (
+  id uuid NOT NULL DEFAULT gen_random_uuid(),
+  notebook_id uuid NOT NULL,
+  title text NOT NULL DEFAULT '',
+  body text NOT NULL DEFAULT '',
+  is_published boolean NOT NULL DEFAULT false,
+  created_at timestamp with time zone NOT NULL DEFAULT now(),
+  updated_at timestamp with time zone NOT NULL DEFAULT now(),
+  updated_by uuid,
+  CONSTRAINT notebook_pages_pkey PRIMARY KEY (id),
+  CONSTRAINT notebook_pages_notebook_id_fkey FOREIGN KEY (notebook_id) REFERENCES public.notebooks(id) ON DELETE CASCADE,
+  CONSTRAINT notebook_pages_updated_by_fkey FOREIGN KEY (updated_by) REFERENCES auth.users(id) ON DELETE SET NULL,
+  CONSTRAINT notebook_pages_title_check CHECK (char_length(title) <= 120),
+  CONSTRAINT notebook_pages_published_check CHECK (NOT is_published OR (btrim(title) <> '' AND btrim(body) <> ''))
+);
+COMMENT ON TABLE public.notebook_pages IS 'Strony zeszytów. body w formacie RichText modułów (akapity, **wyróżnienie**, {kolor}…{/}). Szkic (is_published = false) jest niewidoczny dla użytkowników.';
+CREATE INDEX notebook_pages_notebook_id_idx ON public.notebook_pages USING btree (notebook_id);
+
+CREATE TABLE public.notebook_page_modules (
+  page_id uuid NOT NULL,
+  module_id uuid NOT NULL,
+  CONSTRAINT notebook_page_modules_pkey PRIMARY KEY (page_id, module_id),
+  CONSTRAINT notebook_page_modules_page_id_fkey FOREIGN KEY (page_id) REFERENCES public.notebook_pages(id) ON DELETE CASCADE,
+  CONSTRAINT notebook_page_modules_module_id_fkey FOREIGN KEY (module_id) REFERENCES public.modules(id) ON DELETE CASCADE
+);
+COMMENT ON TABLE public.notebook_page_modules IS 'Nagrody: ukończenie modułu odkrywa stronę (wiele do wielu).';
+CREATE INDEX notebook_page_modules_module_id_idx ON public.notebook_page_modules USING btree (module_id);
+
+-- ---------- Tabele: stan użytkownika (zapis tylko baza) ----------
+CREATE TABLE public.user_page_unlocks (
+  user_id uuid NOT NULL,
+  page_id uuid NOT NULL,
+  module_id uuid,
+  unlocked_at timestamp with time zone NOT NULL DEFAULT now(),
+  seen_at timestamp with time zone,
+  CONSTRAINT user_page_unlocks_pkey PRIMARY KEY (user_id, page_id),
+  CONSTRAINT user_page_unlocks_user_id_fkey FOREIGN KEY (user_id) REFERENCES auth.users(id) ON DELETE CASCADE,
+  CONSTRAINT user_page_unlocks_page_id_fkey FOREIGN KEY (page_id) REFERENCES public.notebook_pages(id) ON DELETE CASCADE,
+  CONSTRAINT user_page_unlocks_module_id_fkey FOREIGN KEY (module_id) REFERENCES public.modules(id) ON DELETE SET NULL
+);
+COMMENT ON TABLE public.user_page_unlocks IS 'Odkryte strony (na zawsze). module_id = moduł, który odkrył stronę („z modułu: …”). seen_at NULL = „nowa”.';
+CREATE INDEX user_page_unlocks_page_id_idx ON public.user_page_unlocks USING btree (page_id);
+
+CREATE TABLE public.user_growth (
+  user_id uuid NOT NULL,
+  max_stage integer NOT NULL DEFAULT 1,
+  celebrated_stage integer NOT NULL DEFAULT 1,
+  updated_at timestamp with time zone NOT NULL DEFAULT now(),
+  CONSTRAINT user_growth_pkey PRIMARY KEY (user_id),
+  CONSTRAINT user_growth_user_id_fkey FOREIGN KEY (user_id) REFERENCES auth.users(id) ON DELETE CASCADE,
+  CONSTRAINT user_growth_max_stage_check CHECK (max_stage BETWEEN 1 AND 9),
+  CONSTRAINT user_growth_celebrated_stage_check CHECK (celebrated_stage BETWEEN 1 AND 9)
+);
+COMMENT ON TABLE public.user_growth IS 'Wiśnia: najwyższy osiągnięty etap (nigdy nie maleje) i ostatni etap, za który pokazano gratulacje.';
+
 -- ---------- Row Level Security (enabled on every table) ----------
 ALTER TABLE public.profiles           ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.user_roles         ENABLE ROW LEVEL SECURITY;
@@ -301,6 +383,12 @@ ALTER TABLE public.paths              ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.path_drafts        ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.user_paths         ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.module_paths       ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.notebooks          ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.notebook_paths     ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.notebook_pages     ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.notebook_page_modules ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.user_page_unlocks  ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.user_growth        ENABLE ROW LEVEL SECURITY;
 
 -- ---------- Primary keys ----------
 ALTER TABLE public.answer_tags ADD CONSTRAINT answer_tags_pkey PRIMARY KEY (answer_id, tag_id);

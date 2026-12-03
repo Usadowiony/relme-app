@@ -3,7 +3,7 @@
 -- =============================================================================
 -- Run after 01_schema.sql and 02_functions.sql (policies call has_role()).
 -- RULE: update in place whenever a policy changes in the live DB.
--- Last synced with live DB: 2026-12-01 (T7 paths)
+-- Last synced with live DB: 2026-12-02 (T8.1 rozwój: zeszyty, wiśnia)
 -- =============================================================================
 
 -- ---------- answer_tags ----------
@@ -102,6 +102,33 @@ CREATE POLICY "user_paths_admin_select" ON public.user_paths AS PERMISSIVE FOR S
 CREATE POLICY "module_paths_admin_all" ON public.module_paths AS PERMISSIVE FOR ALL TO public
   USING (has_role('admin'::app_role))
   WITH CHECK (has_role('admin'::app_role));
+
+-- ---------- Rozwój (T8.1): notebooks / notebook_paths / notebook_pages / notebook_page_modules / user_page_unlocks / user_growth ----------
+-- Treść zeszytów: tylko admin. Użytkownik czyta wyłącznie przez RPC
+-- (zakryte strony nie mogą wyciec przez bezpośredni SELECT).
+CREATE POLICY "notebooks_admin_all" ON public.notebooks AS PERMISSIVE FOR ALL TO public
+  USING (has_role('admin'::app_role))
+  WITH CHECK (has_role('admin'::app_role));
+CREATE POLICY "notebook_paths_admin_all" ON public.notebook_paths AS PERMISSIVE FOR ALL TO public
+  USING (has_role('admin'::app_role))
+  WITH CHECK (has_role('admin'::app_role));
+CREATE POLICY "notebook_pages_admin_all" ON public.notebook_pages AS PERMISSIVE FOR ALL TO public
+  USING (has_role('admin'::app_role))
+  WITH CHECK (has_role('admin'::app_role));
+CREATE POLICY "notebook_page_modules_admin_all" ON public.notebook_page_modules AS PERMISSIVE FOR ALL TO public
+  USING (has_role('admin'::app_role))
+  WITH CHECK (has_role('admin'::app_role));
+
+-- Stan użytkownika: właściciel i admin czytają (admin: liczby/statystyki);
+-- zapis tylko trigger i RPC (SECURITY DEFINER).
+CREATE POLICY "user_page_unlocks_owner_select" ON public.user_page_unlocks AS PERMISSIVE FOR SELECT TO public
+  USING ((auth.uid() = user_id));
+CREATE POLICY "user_page_unlocks_admin_select" ON public.user_page_unlocks AS PERMISSIVE FOR SELECT TO public
+  USING (has_role('admin'::app_role));
+CREATE POLICY "user_growth_owner_select" ON public.user_growth AS PERMISSIVE FOR SELECT TO public
+  USING ((auth.uid() = user_id));
+CREATE POLICY "user_growth_admin_select" ON public.user_growth AS PERMISSIVE FOR SELECT TO public
+  USING (has_role('admin'::app_role));
 
 -- ---------- profiles ----------
 CREATE POLICY "profiles_select_own" ON public.profiles AS PERMISSIVE FOR SELECT TO authenticated
