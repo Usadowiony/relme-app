@@ -1,6 +1,6 @@
 import type { ComponentType } from 'react'
 import type { LucideIcon } from 'lucide-react'
-import { BookOpenText, Flag, ListChecks, MessageCircle, Puzzle, Scale, Sparkles, Users } from 'lucide-react'
+import { BookOpenText, Flag, ListChecks, MessageCircle, PenLine, Puzzle, Scale, Sparkles, Users } from 'lucide-react'
 import type { BlockConfigMap, BlockType } from '../../../../types/modules'
 import type { BaseModalProps } from '../../../../components/ui/popups/BaseModal'
 import type { BlockFormProps } from './fields'
@@ -18,6 +18,8 @@ import { PatternDetectorForm } from './pattern-detector/PatternDetectorForm'
 import { PatternDetectorSummary } from './pattern-detector/PatternDetectorSummary'
 import { QuizForm } from './quiz/QuizForm'
 import { QuizSummary } from './quiz/QuizSummary'
+import { OpenQuestionForm } from './open-question/OpenQuestionForm'
+import { OpenQuestionSummary } from './open-question/OpenQuestionSummary'
 import { KnowledgeViewForm } from './knowledge-view/KnowledgeViewForm'
 import { KnowledgeViewSummary } from './knowledge-view/KnowledgeViewSummary'
 
@@ -144,6 +146,17 @@ export const BLOCK_REGISTRY: Record<BlockType, AnyBlockDefinition> = {
     modalWidth: 'lg',
     Form: QuizForm,
     Summary: QuizSummary,
+  }),
+  'exercise-open-question': defineBlock({
+    type: 'exercise-open-question',
+    label: 'Pytanie otwarte',
+    description: 'Własna odpowiedź, wraca jako „wtedy i teraz”',
+    icon: PenLine,
+    color: '#E2553F',
+    category: 'exercise',
+    modalWidth: 'xl',
+    Form: OpenQuestionForm,
+    Summary: OpenQuestionSummary,
   }),
 }
 

@@ -21,6 +21,7 @@ export type BlockType =
   | 'exercise-i-message'
   | 'exercise-pattern-detector'
   | 'exercise-quiz'
+  | 'exercise-open-question'
   | 'knowledge-view'
 
 // ============================================================
@@ -278,6 +279,16 @@ export type ExerciseQuizConfig = {
   remember: Callout | null
 }
 
+// --- exercise-open-question ---
+// "Pytanie dla Ciebie" (T8.2). The config holds only the id: the text comes
+// from the library (open_questions), so both uses on a path always show the
+// same question. Playback: the app asks the DB (get_open_question) for the
+// text and the user's state; the first answer is hidden, the second one opens
+// the "wtedy / teraz" comparison. Cannot be skipped. Answers are private.
+export type ExerciseOpenQuestionConfig = {
+  question_id: string | null // null = not chosen yet (draft only)
+}
+
 // --- knowledge-view ---
 // "Widok wiedzy" (progress label in the app: "Dawka wiedzy"). A free-form
 // reading screen: an ordered list of elements the admin adds, removes and
@@ -343,6 +354,7 @@ export type BlockConfigMap = {
   'exercise-i-message': ExerciseIMessageConfig
   'exercise-pattern-detector': ExercisePatternDetectorConfig
   'exercise-quiz': ExerciseQuizConfig
+  'exercise-open-question': ExerciseOpenQuestionConfig
   'knowledge-view': KnowledgeViewConfig
 }
 

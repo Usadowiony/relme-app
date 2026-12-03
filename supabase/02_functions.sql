@@ -5,7 +5,7 @@
 -- Includes triggers on auth.users (new-user bootstrap) and the DDL event trigger
 -- that auto-enables RLS on new public tables.
 -- RULE: update in place whenever a function/trigger changes in the live DB.
--- Last synced with live DB: 2026-12-02 (T8.1 rozwój: zeszyty, wiśnia)
+-- Last synced with live DB: 2026-12-03 (T8.2 pytania otwarte)
 -- =============================================================================
 
 -- ---------- Role helper (used by all admin policies) ----------
@@ -753,6 +753,8 @@ BEGIN
     RAISE EXCEPTION 'Nie można opublikować wersji bez widoków.';
   END IF;
 
+  PERFORM public.validate_open_questions(v_version.module_id, v_version.flow_data);
+
   UPDATE public.module_versions SET published_at = COALESCE(published_at, now()) WHERE id = p_version_id;
   UPDATE public.modules SET live_version_id = p_version_id, updated_at = now() WHERE id = v_version.module_id;
 END;
@@ -1070,6 +1072,20 @@ BEGIN
   IF v_bad IS NOT NULL THEN
     RAISE EXCEPTION 'Moduł „%” nie jest przypisany do tej ścieżki.', v_bad;
   END IF;
+
+  -- Pytanie otwarte najwyżej w 2 modułach ścieżki („wtedy” i „teraz”), T8.2.
+  SELECT q.text INTO v_bad
+    FROM public.modules m
+    JOIN public.module_versions mv ON mv.id = m.live_version_id
+    CROSS JOIN LATERAL public.flow_open_question_ids(mv.flow_data) AS u(question_id)
+    JOIN public.open_questions q ON q.id::text = u.question_id
+   WHERE m.id::text = ANY (v_modules)
+   GROUP BY q.id, q.text
+  HAVING count(DISTINCT m.id) > 2
+   LIMIT 1;
+  IF v_bad IS NOT NULL THEN
+    RAISE EXCEPTION 'Pytanie „%” jest w więcej niż 2 modułach tej ścieżki. Zostaw je w dwóch.', v_bad;
+  END IF;
 END;
 $function$;
 
@@ -1307,6 +1323,7 @@ $function$;
 
 -- Półka użytkownika: etap wiśni + zeszyty z licznikami.
 -- Zwraca: {stage, modules_done, modules_total, next_stage_in (null na 9), has_new,
+--          then_now_total, then_now_pending (kropka świeci też za nieuzupełnione),
 --          notebooks: [{id, name, color_key, total_pages, unlocked_pages, new_pages}]}
 CREATE OR REPLACE FUNCTION public.get_my_shelf()
  RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path TO 'public'
@@ -1319,6 +1336,8 @@ DECLARE
   v_stage integer;
   v_next integer;
   v_notebooks jsonb;
+  v_pending integer;
+  v_then_now integer;
 BEGIN
   IF v_uid IS NULL THEN
     RAISE EXCEPTION 'Brak zalogowanego użytkownika.';
@@ -1355,12 +1374,19 @@ BEGIN
     ) s
     JOIN public.notebooks n ON n.id = s.notebook_id;
 
+  SELECT count(*) FILTER (WHERE t.change_text IS NULL), count(*)
+    INTO v_pending, v_then_now
+    FROM public.user_then_now t
+   WHERE t.user_id = v_uid;
+
   RETURN jsonb_build_object(
     'stage', v_stage,
     'modules_done', v_done,
     'modules_total', v_total,
     'next_stage_in', v_next,
-    'has_new', EXISTS (SELECT 1 FROM jsonb_array_elements(v_notebooks) e WHERE (e->>'new_pages')::integer > 0),
+    'then_now_total', v_then_now,
+    'then_now_pending', v_pending,
+    'has_new', v_pending > 0 OR EXISTS (SELECT 1 FROM jsonb_array_elements(v_notebooks) e WHERE (e->>'new_pages')::integer > 0),
     'notebooks', v_notebooks
   );
 END;
@@ -1538,6 +1564,363 @@ BEGIN
 END;
 $function$;
 
+-- ---------- Pytania otwarte (T8.2): „wtedy i teraz” ----------
+
+-- Id pytań otwartych w treści modułu (z powtórzeniami; puste pomija).
+CREATE OR REPLACE FUNCTION public.flow_open_question_ids(p_flow jsonb)
+ RETURNS SETOF text LANGUAGE sql IMMUTABLE SET search_path TO 'public'
+AS $function$
+  SELECT x #>> '{}'
+    FROM jsonb_path_query(p_flow, '$.views[*] ? (@.block_type == "exercise-open-question").config.question_id') AS x
+   WHERE jsonb_typeof(x) = 'string' AND x #>> '{}' <> '';
+$function$;
+
+-- Walidacja przy publikacji wersji modułu (komunikat dla admina).
+CREATE OR REPLACE FUNCTION public.validate_open_questions(p_module_id uuid, p_flow jsonb)
+ RETURNS void LANGUAGE plpgsql STABLE SET search_path TO 'public'
+AS $function$
+DECLARE
+  v_blocks integer;
+  v_known integer;
+  v_text text;
+  v_path text;
+BEGIN
+  SELECT count(*) INTO v_blocks
+    FROM jsonb_array_elements(COALESCE(p_flow->'views', '[]'::jsonb)) v
+   WHERE v->>'block_type' = 'exercise-open-question';
+  IF v_blocks = 0 THEN
+    RETURN;
+  END IF;
+
+  SELECT count(*) INTO v_known
+    FROM public.flow_open_question_ids(p_flow) AS u(question_id)
+    JOIN public.open_questions q ON q.id::text = u.question_id;
+  IF v_known <> v_blocks THEN
+    RAISE EXCEPTION 'Blok „Pytanie otwarte” nie ma wybranego pytania albo pytanie zostało usunięte.';
+  END IF;
+
+  SELECT q.text INTO v_text
+    FROM public.flow_open_question_ids(p_flow) AS u(question_id)
+    JOIN public.open_questions q ON q.id::text = u.question_id
+   GROUP BY q.id, q.text HAVING count(*) > 1
+   LIMIT 1;
+  IF v_text IS NOT NULL THEN
+    RAISE EXCEPTION 'Pytanie „%” jest w tym module dwa razy.', v_text;
+  END IF;
+
+  -- Trzecie użycie na którejś ścieżce, na której stoi moduł.
+  SELECT q.text, p.name INTO v_text, v_path
+    FROM public.flow_open_question_ids(p_flow) AS u(question_id)
+    JOIN public.open_questions q ON q.id::text = u.question_id
+    JOIN public.paths p ON EXISTS (
+      SELECT 1 FROM public.path_module_positions(p.id) pos WHERE pos.module_id = p_module_id)
+   WHERE (
+     SELECT count(DISTINCT m.id)
+       FROM public.path_module_positions(p.id) pos
+       JOIN public.modules m ON m.id = pos.module_id AND m.id <> p_module_id
+       JOIN public.module_versions mv ON mv.id = m.live_version_id
+      WHERE EXISTS (
+        SELECT 1 FROM public.flow_open_question_ids(mv.flow_data) AS o(question_id)
+         WHERE o.question_id = u.question_id)
+   ) >= 2
+   LIMIT 1;
+  IF v_text IS NOT NULL THEN
+    RAISE EXCEPTION 'Pytanie „%” jest już w dwóch innych modułach ścieżki „%”. Trzeci raz nie można.', v_text, v_path;
+  END IF;
+END;
+$function$;
+
+-- Pytania z odpowiedziami albo użyte w module nie da się usunąć.
+CREATE OR REPLACE FUNCTION public.open_questions_delete_guard()
+ RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path TO 'public'
+AS $function$
+BEGIN
+  IF EXISTS (SELECT 1 FROM public.user_open_answers WHERE question_id = OLD.id) THEN
+    RAISE EXCEPTION 'Nie można usunąć pytania, na które ktoś już odpowiedział.';
+  END IF;
+  IF EXISTS (
+       SELECT 1 FROM public.module_drafts d
+       CROSS JOIN LATERAL public.flow_open_question_ids(d.flow_data) AS u(question_id)
+       WHERE u.question_id = OLD.id::text)
+     OR EXISTS (
+       SELECT 1 FROM public.module_versions v
+       CROSS JOIN LATERAL public.flow_open_question_ids(v.flow_data) AS u(question_id)
+       WHERE u.question_id = OLD.id::text) THEN
+    RAISE EXCEPTION 'Nie można usunąć pytania, które jest w module (także w szkicu albo w starszej wersji).';
+  END IF;
+  RETURN OLD;
+END;
+$function$;
+
+-- Pytanie stojące w danym widoku modułu: wersja użytkownika (przypięta w
+-- postępie), a bez postępu wersja live.
+CREATE OR REPLACE FUNCTION public.open_question_in_view(p_user_id uuid, p_module_id uuid, p_view_id text)
+ RETURNS uuid LANGUAGE sql STABLE SECURITY DEFINER SET search_path TO 'public'
+AS $function$
+  SELECT q.id
+    FROM public.module_versions mv
+    CROSS JOIN LATERAL jsonb_array_elements(mv.flow_data->'views') AS v(view)
+    JOIN public.open_questions q ON q.id::text = v.view->'config'->>'question_id'
+   WHERE mv.id = COALESCE(
+           (SELECT p.module_version_id FROM public.module_progress p WHERE p.module_id = p_module_id AND p.user_id = p_user_id),
+           (SELECT m.live_version_id FROM public.modules m WHERE m.id = p_module_id))
+     AND mv.module_id = p_module_id
+     AND v.view->>'id' = p_view_id
+     AND v.view->>'block_type' = 'exercise-open-question'
+   LIMIT 1;
+$function$;
+
+-- Porównania użytkownika. „Wtedy” / „teraz” = kolejność odpowiedzi w czasie.
+-- Do uzupełnienia na górze, potem najnowsze.
+CREATE OR REPLACE FUNCTION public.user_then_now_list(p_user_id uuid, p_question_id uuid DEFAULT NULL)
+ RETURNS jsonb LANGUAGE sql STABLE SECURITY DEFINER SET search_path TO 'public'
+AS $function$
+  SELECT COALESCE(jsonb_agg(jsonb_build_object(
+           'question_id', t.question_id,
+           'question', q.text,
+           'change_text', t.change_text,
+           'unlocked_at', t.created_at,
+           'then', jsonb_build_object('answer', a.list[1]->>'answer', 'module_title', a.list[1]->>'module_title', 'at', a.list[1]->>'at'),
+           'now', jsonb_build_object('answer', a.list[2]->>'answer', 'module_title', a.list[2]->>'module_title', 'at', a.list[2]->>'at'))
+           ORDER BY t.change_text IS NOT NULL, t.created_at DESC), '[]'::jsonb)
+    FROM public.user_then_now t
+    JOIN public.open_questions q ON q.id = t.question_id
+    JOIN LATERAL (
+      SELECT array_agg(jsonb_build_object('answer', ua.answer, 'module_title', m.title, 'at', ua.created_at)
+                       ORDER BY ua.created_at, ua.module_id) AS list
+        FROM public.user_open_answers ua
+        JOIN public.modules m ON m.id = ua.module_id
+       WHERE ua.user_id = t.user_id AND ua.question_id = t.question_id
+    ) a ON cardinality(a.list) >= 2
+   WHERE t.user_id = p_user_id AND (p_question_id IS NULL OR t.question_id = p_question_id);
+$function$;
+
+-- Stan pytania w module dla użytkownika (wspólny wynik RPC poniżej).
+CREATE OR REPLACE FUNCTION public.open_question_state(p_user_id uuid, p_module_id uuid, p_question_id uuid)
+ RETURNS jsonb LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path TO 'public'
+AS $function$
+DECLARE
+  v_text text;
+  v_answer text;
+  v_others integer;
+  v_completed boolean;
+  v_revealed boolean;
+  v_can_write boolean;
+  v_comes_back boolean;
+  v_compare jsonb;
+BEGIN
+  SELECT q.text INTO v_text FROM public.open_questions q WHERE q.id = p_question_id;
+
+  SELECT a.answer INTO v_answer FROM public.user_open_answers a
+   WHERE a.user_id = p_user_id AND a.question_id = p_question_id AND a.module_id = p_module_id;
+
+  SELECT count(*) INTO v_others FROM public.user_open_answers a
+   WHERE a.user_id = p_user_id AND a.question_id = p_question_id AND a.module_id <> p_module_id;
+
+  v_completed := EXISTS (
+    SELECT 1 FROM public.module_progress p
+     WHERE p.user_id = p_user_id AND p.module_id = p_module_id AND p.completed_at IS NOT NULL);
+  v_revealed := EXISTS (
+    SELECT 1 FROM public.user_then_now t WHERE t.user_id = p_user_id AND t.question_id = p_question_id);
+  v_can_write := NOT v_completed AND NOT v_revealed AND v_others < 2;
+
+  -- Czy zapytamy jeszcze raz: nieukończony moduł ścieżki z tym samym pytaniem.
+  v_comes_back := v_others = 0 AND EXISTS (
+    SELECT 1
+      FROM public.user_paths up
+      JOIN public.path_module_positions(up.path_id) pos ON pos.module_id <> p_module_id
+      JOIN public.modules m ON m.id = pos.module_id
+      JOIN public.module_versions mv ON mv.id = m.live_version_id
+     WHERE up.user_id = p_user_id
+       AND EXISTS (
+         SELECT 1 FROM public.flow_open_question_ids(mv.flow_data) AS u(question_id)
+          WHERE u.question_id = p_question_id::text)
+       AND NOT EXISTS (
+         SELECT 1 FROM public.module_progress p
+          WHERE p.user_id = p_user_id AND p.module_id = m.id AND p.completed_at IS NOT NULL));
+
+  -- Porównanie tylko w module, w którym padła jedna z dwóch odpowiedzi.
+  IF v_revealed AND v_answer IS NOT NULL THEN
+    v_compare := public.user_then_now_list(p_user_id, p_question_id)->0;
+  END IF;
+
+  RETURN jsonb_build_object(
+    'question_id', p_question_id,
+    'question', v_text,
+    'answered', v_answer IS NOT NULL,
+    -- Schowana: moduł ukończony, a porównanie jeszcze zamknięte.
+    'answer', CASE WHEN v_can_write OR v_revealed THEN v_answer END,
+    'can_write', v_can_write,
+    'comes_back', v_comes_back,
+    'then_now', v_compare
+  );
+END;
+$function$;
+
+-- ---------- RPC: aplikacja mobilna ----------
+
+-- Zwraca: {question_id, question, answered, answer|null, can_write, comes_back,
+--          then_now|null: {question_id, question, change_text|null, unlocked_at,
+--          then: {answer, module_title, at}, now: {…}}}
+CREATE OR REPLACE FUNCTION public.get_open_question(p_module_id uuid, p_view_id text)
+ RETURNS jsonb LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path TO 'public'
+AS $function$
+DECLARE
+  v_uid uuid := auth.uid();
+  v_question uuid;
+BEGIN
+  IF v_uid IS NULL THEN
+    RAISE EXCEPTION 'Brak zalogowanego użytkownika.';
+  END IF;
+  v_question := public.open_question_in_view(v_uid, p_module_id, p_view_id);
+  IF v_question IS NULL THEN
+    RAISE EXCEPTION 'To pytanie jest niedostępne.';
+  END IF;
+  RETURN public.open_question_state(v_uid, p_module_id, v_question);
+END;
+$function$;
+
+-- Zapis odpowiedzi (także poprawka przed końcem modułu). Druga odpowiedź od razu
+-- odblokowuje porównanie. Gdy pisać już nie wolno, nic nie zmienia i oddaje stan
+-- (bezpieczne ponowienie po zerwanym połączeniu).
+CREATE OR REPLACE FUNCTION public.save_open_answer(p_module_id uuid, p_view_id text, p_answer text)
+ RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path TO 'public'
+AS $function$
+DECLARE
+  v_uid uuid := auth.uid();
+  v_question uuid;
+  v_answer text := btrim(p_answer);
+BEGIN
+  IF v_uid IS NULL THEN
+    RAISE EXCEPTION 'Brak zalogowanego użytkownika.';
+  END IF;
+  v_question := public.open_question_in_view(v_uid, p_module_id, p_view_id);
+  IF v_question IS NULL THEN
+    RAISE EXCEPTION 'To pytanie jest niedostępne.';
+  END IF;
+  IF v_answer IS NULL OR char_length(v_answer) NOT BETWEEN 3 AND 1000 THEN
+    RAISE EXCEPTION 'Odpowiedź musi mieć od 3 do 1000 znaków.';
+  END IF;
+
+  -- Dwa telefony naraz: zapisy jednego pytania idą po kolei.
+  PERFORM pg_advisory_xact_lock(hashtextextended(v_uid::text || v_question::text, 0));
+
+  IF (public.open_question_state(v_uid, p_module_id, v_question)->>'can_write')::boolean THEN
+    INSERT INTO public.user_open_answers (user_id, question_id, module_id, answer)
+    VALUES (v_uid, v_question, p_module_id, v_answer)
+    ON CONFLICT (user_id, question_id, module_id) DO UPDATE SET answer = EXCLUDED.answer, updated_at = now();
+
+    IF (SELECT count(*) FROM public.user_open_answers WHERE user_id = v_uid AND question_id = v_question) >= 2 THEN
+      INSERT INTO public.user_then_now (user_id, question_id) VALUES (v_uid, v_question)
+      ON CONFLICT (user_id, question_id) DO NOTHING;
+    END IF;
+  END IF;
+
+  RETURN public.open_question_state(v_uid, p_module_id, v_question);
+END;
+$function$;
+
+CREATE OR REPLACE FUNCTION public.get_my_then_now()
+ RETURNS jsonb LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path TO 'public'
+AS $function$
+BEGIN
+  IF auth.uid() IS NULL THEN
+    RAISE EXCEPTION 'Brak zalogowanego użytkownika.';
+  END IF;
+  RETURN public.user_then_now_list(auth.uid());
+END;
+$function$;
+
+-- „Co się zmieniło?” – zapis i późniejsza poprawka. Zwraca porównanie.
+CREATE OR REPLACE FUNCTION public.save_then_now(p_question_id uuid, p_change_text text)
+ RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path TO 'public'
+AS $function$
+DECLARE
+  v_uid uuid := auth.uid();
+  v_text text := btrim(p_change_text);
+BEGIN
+  IF v_uid IS NULL THEN
+    RAISE EXCEPTION 'Brak zalogowanego użytkownika.';
+  END IF;
+  IF v_text IS NULL OR char_length(v_text) NOT BETWEEN 3 AND 1000 THEN
+    RAISE EXCEPTION 'Tekst musi mieć od 3 do 1000 znaków.';
+  END IF;
+  UPDATE public.user_then_now SET change_text = v_text, updated_at = now()
+   WHERE user_id = v_uid AND question_id = p_question_id;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'To porównanie jest niedostępne.';
+  END IF;
+  RETURN public.user_then_now_list(v_uid, p_question_id)->0;
+END;
+$function$;
+
+-- ---------- RPC: panel admina ----------
+
+-- Biblioteka: użycia i LICZBA osób, które odpowiedziały (bez treści odpowiedzi).
+-- Zwraca: [{id, text, created_at, updated_at, people, can_delete,
+--   path_uses: [{path_id, module_id, module_title, ord, chapter_no, chapter_title}],
+--   live_modules: [{id, title}], draft_modules: [{id, title}]}]
+-- path_uses = wersje live w opublikowanych układach ścieżek.
+CREATE OR REPLACE FUNCTION public.get_open_questions_overview()
+ RETURNS jsonb LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path TO 'public'
+AS $function$
+BEGIN
+  IF NOT public.has_role('admin') THEN
+    RAISE EXCEPTION 'Brak uprawnień administratora.';
+  END IF;
+
+  RETURN (
+    WITH live AS (
+      SELECT DISTINCT m.id AS module_id, m.title, u.question_id
+        FROM public.modules m
+        JOIN public.module_versions mv ON mv.id = m.live_version_id
+        CROSS JOIN LATERAL public.flow_open_question_ids(mv.flow_data) AS u(question_id)
+    ), drafts AS (
+      SELECT DISTINCT m.id AS module_id, m.title, u.question_id
+        FROM public.modules m
+        JOIN public.module_drafts d ON d.module_id = m.id
+        CROSS JOIN LATERAL public.flow_open_question_ids(d.flow_data) AS u(question_id)
+    ), versions AS (
+      SELECT DISTINCT u.question_id
+        FROM public.module_versions v
+        CROSS JOIN LATERAL public.flow_open_question_ids(v.flow_data) AS u(question_id)
+    ), spots AS (
+      SELECT p.id AS path_id, c.no AS chapter_no, c.ch->>'title' AS chapter_title,
+             pos.module_id, pos.ord
+        FROM public.paths p
+        CROSS JOIN LATERAL jsonb_array_elements(p.layout->'chapters') WITH ORDINALITY AS c(ch, no)
+        CROSS JOIN LATERAL jsonb_array_elements(c.ch->'nodes') AS n
+        JOIN LATERAL public.path_module_positions(p.id) pos ON pos.module_id::text = n->>'module_id'
+    )
+    SELECT COALESCE(jsonb_agg(jsonb_build_object(
+             'id', q.id, 'text', q.text, 'created_at', q.created_at, 'updated_at', q.updated_at,
+             'people', a.people,
+             'can_delete', a.people = 0
+               AND NOT EXISTS (SELECT 1 FROM versions v WHERE v.question_id = q.id::text)
+               AND NOT EXISTS (SELECT 1 FROM drafts d WHERE d.question_id = q.id::text),
+             'path_uses', COALESCE((
+               SELECT jsonb_agg(jsonb_build_object(
+                        'path_id', s.path_id, 'module_id', l.module_id, 'module_title', l.title,
+                        'ord', s.ord, 'chapter_no', s.chapter_no, 'chapter_title', s.chapter_title)
+                        ORDER BY s.path_id, s.ord)
+                 FROM live l JOIN spots s ON s.module_id = l.module_id
+                WHERE l.question_id = q.id::text), '[]'::jsonb),
+             'live_modules', COALESCE((
+               SELECT jsonb_agg(jsonb_build_object('id', l.module_id, 'title', l.title) ORDER BY l.title)
+                 FROM live l WHERE l.question_id = q.id::text), '[]'::jsonb),
+             'draft_modules', COALESCE((
+               SELECT jsonb_agg(jsonb_build_object('id', d.module_id, 'title', d.title) ORDER BY d.title)
+                 FROM drafts d WHERE d.question_id = q.id::text), '[]'::jsonb))
+             ORDER BY q.created_at DESC, q.id), '[]'::jsonb)
+      FROM public.open_questions q
+      CROSS JOIN LATERAL (
+        SELECT count(DISTINCT ua.user_id)::integer AS people
+          FROM public.user_open_answers ua WHERE ua.question_id = q.id
+      ) a
+  );
+END;
+$function$;
+
 -- ---------- Uprawnienia do funkcji ----------
 -- Wewnętrzne: nikt z zewnątrz (sync dla cudzego user_id, odczyt cudzych stron).
 REVOKE EXECUTE ON FUNCTION public.sync_user_growth(uuid, boolean) FROM PUBLIC, anon, authenticated;
@@ -1560,6 +1943,23 @@ GRANT EXECUTE ON FUNCTION public.get_notebook_shelf_status() TO authenticated;
 GRANT EXECUTE ON FUNCTION public.get_notebook_page_positions(uuid) TO authenticated;
 GRANT EXECUTE ON FUNCTION public.reorder_notebooks(uuid[]) TO authenticated;
 
+-- Pytania otwarte (T8.2): wewnętrzne bez dostępu z zewnątrz.
+REVOKE EXECUTE ON FUNCTION public.validate_open_questions(uuid, jsonb) FROM PUBLIC, anon, authenticated;
+REVOKE EXECUTE ON FUNCTION public.open_questions_delete_guard() FROM PUBLIC, anon, authenticated;
+REVOKE EXECUTE ON FUNCTION public.open_question_in_view(uuid, uuid, text) FROM PUBLIC, anon, authenticated;
+REVOKE EXECUTE ON FUNCTION public.user_then_now_list(uuid, uuid) FROM PUBLIC, anon, authenticated;
+REVOKE EXECUTE ON FUNCTION public.open_question_state(uuid, uuid, uuid) FROM PUBLIC, anon, authenticated;
+REVOKE EXECUTE ON FUNCTION public.get_open_question(uuid, text) FROM PUBLIC, anon;
+REVOKE EXECUTE ON FUNCTION public.save_open_answer(uuid, text, text) FROM PUBLIC, anon;
+REVOKE EXECUTE ON FUNCTION public.get_my_then_now() FROM PUBLIC, anon;
+REVOKE EXECUTE ON FUNCTION public.save_then_now(uuid, text) FROM PUBLIC, anon;
+REVOKE EXECUTE ON FUNCTION public.get_open_questions_overview() FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.get_open_question(uuid, text) TO authenticated;
+GRANT EXECUTE ON FUNCTION public.save_open_answer(uuid, text, text) TO authenticated;
+GRANT EXECUTE ON FUNCTION public.get_my_then_now() TO authenticated;
+GRANT EXECUTE ON FUNCTION public.save_then_now(uuid, text) TO authenticated;
+GRANT EXECUTE ON FUNCTION public.get_open_questions_overview() TO authenticated;
+
 -- ---------- Triggers ----------
 CREATE TRIGGER set_profiles_updated_at BEFORE UPDATE ON public.profiles FOR EACH ROW EXECUTE FUNCTION set_profile_updated_at();
 CREATE TRIGGER on_auth_user_created AFTER INSERT ON auth.users FOR EACH ROW EXECUTE FUNCTION handle_new_user_profile();
@@ -1574,3 +1974,5 @@ CREATE TRIGGER module_progress_growth_sync AFTER INSERT OR UPDATE OF completed_a
 CREATE TRIGGER notebook_paths_limit BEFORE INSERT ON public.notebook_paths FOR EACH ROW EXECUTE FUNCTION public.notebook_paths_limit();
 CREATE TRIGGER notebooks_touch_updated_at BEFORE UPDATE ON public.notebooks FOR EACH ROW EXECUTE FUNCTION public.touch_updated_at();
 CREATE TRIGGER notebook_pages_touch_updated_at BEFORE UPDATE ON public.notebook_pages FOR EACH ROW EXECUTE FUNCTION public.touch_updated_at();
+CREATE TRIGGER open_questions_touch_updated_at BEFORE UPDATE ON public.open_questions FOR EACH ROW EXECUTE FUNCTION public.touch_updated_at();
+CREATE TRIGGER open_questions_delete_guard BEFORE DELETE ON public.open_questions FOR EACH ROW EXECUTE FUNCTION public.open_questions_delete_guard();

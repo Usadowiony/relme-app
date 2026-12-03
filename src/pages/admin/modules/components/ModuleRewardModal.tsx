@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import type { ReactNode } from 'react'
-import { ArrowLeft, Link2, Pencil, PenLine, Unlink } from 'lucide-react'
+import { ArrowLeft, History, Link2, Pencil, PenLine, Unlink } from 'lucide-react'
 import { BaseModal } from '../../../../components/ui/popups/BaseModal'
 import { AsyncButton } from '../../../../components/ui/buttons/Button'
 import { ConfirmDialog } from '../../../../components/ui/popups/ConfirmDialog'
@@ -15,6 +15,8 @@ import { getModules } from '../../../../api/modules.api'
 import type { NotebookListItem, NotebookPage } from '../../../../types/notebooks'
 import type { ModuleListItem } from '../../../../types/modules'
 import type { Path } from '../../../../types/paths'
+import type { OpenQuestion } from '../../../../types/openQuestions'
+import { usageWithModule } from '../../../../utils/openQuestions'
 import { pagePlacements, pathsWithModule } from '../../../../utils/notebooks'
 import { NotebookCover } from '../../notebooks/components/NotebookCover'
 import { PageEditorModal } from '../../notebooks/components/PageEditorModal'
@@ -24,6 +26,8 @@ type Props = {
   module: { id: string; title: string }
   /** All paths with their PUBLISHED layouts. */
   paths: Path[]
+  /** Open questions in this module's draft ("wtedy i teraz" info). */
+  moduleQuestions: OpenQuestion[]
   onClose: () => void
   /** Number of reward pages after a change (header badge). */
   onCountChange: (count: number) => void
@@ -36,7 +40,7 @@ type View = 'list' | 'new' | 'attach'
  * is written right here or an existing one is attached. Notebooks standing on
  * a path where this module is placed come first; the rest are greyed out.
  */
-export function ModuleRewardModal({ isOpen, module, paths, onClose, onCountChange }: Props) {
+export function ModuleRewardModal({ isOpen, module, paths, moduleQuestions, onClose, onCountChange }: Props) {
   const [view, setView] = useState<View>('list')
   const [rewards, setRewards] = useState<NotebookPage[]>([])
   const [notebooks, setNotebooks] = useState<NotebookListItem[]>([])
@@ -187,6 +191,21 @@ export function ModuleRewardModal({ isOpen, module, paths, onClose, onCountChang
                   })}
                 </ul>
               )}
+
+              {moduleQuestions.map(q => {
+                const second = usageWithModule(q, module, paths).filter(u => u.uses[1]?.module_id === module.id)
+                return (
+                  <div key={q.id} className="flex items-start gap-3 rounded-[14px] bg-neutral px-4 py-3 text-[13px] text-dark/70">
+                    <History className="mt-0.5 size-4 shrink-0" />
+                    <span>
+                      Pytanie <b>„{q.text}”</b>:{' '}
+                      {second.length > 0
+                        ? `ten moduł stoi jako drugi (${second.map(u => u.path.name).join(', ')}), więc zwykle odblokuje „wtedy i teraz”.`
+                        : 'ten moduł zwykle zbiera pierwszą odpowiedź. Porównanie odblokuje drugi moduł z tym pytaniem.'}
+                    </span>
+                  </div>
+                )
+              })}
 
               <div className="grid grid-cols-2 gap-3">
                 <ActionCard

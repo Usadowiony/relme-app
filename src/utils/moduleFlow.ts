@@ -5,6 +5,7 @@ import type {
   CalloutVariant,
   ContrastListCard,
   ExerciseMessengerConfig,
+  ExerciseOpenQuestionConfig,
   ExercisePollConfig,
   ExerciseThoughtRecordConfig,
   KnowledgeBehavioralContrastConfig,
@@ -170,6 +171,10 @@ export function normalizeFlow(raw: unknown): ModuleFlowData {
           case 'exercise-quiz': {
             const config: ExerciseQuizConfig = { ...createDefaultConfig('exercise-quiz'), ...(view.config as object) }
             return { ...view, config: { ...config, remember: normalizeCallout(config.remember, 'remember') } }
+          }
+          case 'exercise-open-question': {
+            const id = (view.config as Partial<ExerciseOpenQuestionConfig> | null)?.question_id
+            return { ...view, config: { question_id: typeof id === 'string' && id ? id : null } }
           }
           case 'knowledge-view':
             return { ...view, config: normalizeKnowledgeViewConfig(view.config) }
@@ -569,6 +574,7 @@ export function createDefaultConfig<K extends BlockType>(type: K): BlockConfigMa
       options: [],
       remember: null,
     }),
+    'exercise-open-question': () => ({ question_id: null }),
     'knowledge-view': () => ({
       elements: [{ ...createKnowledgeElement('heading'), level: 1 }, createKnowledgeElement('paragraph')],
     }),
@@ -894,6 +900,8 @@ export function validateView(view: ModuleView): ValidationErrors {
       return validatePatternDetector(view.config)
     case 'exercise-quiz':
       return validateQuiz(view.config)
+    case 'exercise-open-question':
+      return view.config.question_id ? {} : { question_id: 'Wybierz pytanie.' }
     case 'knowledge-view':
       return {} // decision 14.11.2026: no limits or required fields — the admin decides
   }
@@ -901,14 +909,27 @@ export function validateView(view: ModuleView): ValidationErrors {
 
 export type FlowIssue = { viewIndex: number; viewId: string; errors: ValidationErrors }
 
+/** Open question ids in a module (one per block that has a question). */
+export function flowQuestionIds(flow: ModuleFlowData): string[] {
+  return flow.views.flatMap(v => (v.block_type === 'exercise-open-question' && v.config.question_id ? [v.config.question_id] : []))
+}
+
 /** Full content validation (used before publishing). */
 export function validateFlowContent(flow: ModuleFlowData): FlowIssue[] {
+  const seen = new Set<string>()
   return flow.views
-    .map((view, viewIndex) => ({ viewIndex, viewId: view.id, errors: validateView(view) }))
+    .map((view, viewIndex) => {
+      const errors = validateView(view)
+      if (view.block_type === 'exercise-open-question' && view.config.question_id) {
+        if (seen.has(view.config.question_id)) errors.question_id = 'To pytanie jest już w tym module.'
+        seen.add(view.config.question_id)
+      }
+      return { viewIndex, viewId: view.id, errors }
+    })
     .filter(issue => Object.keys(issue.errors).length > 0)
 }
 
-const KNOWN_BLOCK_TYPES: readonly string[] = ['exercise-messenger', 'knowledge-behavioral-contrast', 'exercise-poll', 'exercise-thought-record', 'exercise-i-message', 'exercise-pattern-detector', 'exercise-quiz', 'knowledge-view']
+const KNOWN_BLOCK_TYPES: readonly string[] = ['exercise-messenger', 'knowledge-behavioral-contrast', 'exercise-poll', 'exercise-thought-record', 'exercise-i-message', 'exercise-pattern-detector', 'exercise-quiz', 'exercise-open-question', 'knowledge-view']
 
 /**
  * Structural validation (used before every save). Drafts may hold incomplete

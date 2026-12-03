@@ -29,7 +29,10 @@ import { ModuleKindIcon } from '../../../components/admin/ModuleKindIcon'
 import { ModuleSettingsModal } from './components/ModuleSettingsModal'
 import { ModuleRewardModal } from './components/ModuleRewardModal'
 import { getModuleRewardPages } from '../../../api/notebooks.api'
-import { createDefaultConfig, flowsEqual, validateView } from '../../../utils/moduleFlow'
+import { getOpenQuestions } from '../../../api/openQuestions.api'
+import type { OpenQuestion } from '../../../types/openQuestions'
+import { OpenQuestionsContext } from './blocks/open-question/openQuestionsContext'
+import { createDefaultConfig, flowQuestionIds, flowsEqual, validateView } from '../../../utils/moduleFlow'
 import { Toast } from '../../../components/ui/popups/Toast'
 import { DraftConflictNotice, SaveIndicator } from '../../../components/admin/DraftStatus'
 import { useModuleFlow } from './hooks/useModuleFlow'
@@ -89,6 +92,36 @@ function ModuleEditor({ data }: { data: ModuleEditorData }) {
   })
   const draftDiffersFromLive = versions.liveVersion !== null && !flowsEqual(versions.liveVersion.flow_data, flow)
 
+  // Open questions library for the "Pytanie otwarte" block.
+  const [questions, setQuestions] = useState<OpenQuestion[] | null>(null)
+  const [questionsError, setQuestionsError] = useState<string | null>(null)
+  const reloadQuestions = useCallback(
+    () =>
+      getOpenQuestions()
+        .then(list => {
+          setQuestions(list)
+          setQuestionsError(null)
+        })
+        .catch((err: unknown) =>
+          setQuestionsError(err instanceof Error ? err.message : 'Nie udało się pobrać pytań otwartych.')
+        ),
+    []
+  )
+  useEffect(() => {
+    void reloadQuestions()
+  }, [reloadQuestions])
+  const openQuestions = useMemo(
+    () => ({
+      module: { id: module.id, title: module.title },
+      paths,
+      flowQuestionIds: flowQuestionIds(flow),
+      questions,
+      error: questionsError,
+      reload: reloadQuestions,
+    }),
+    [module.id, module.title, paths, flow, questions, questionsError, reloadQuestions]
+  )
+
   const [editTarget, setEditTarget] = useState<EditTarget | null>(null)
   const [isPickerOpen, setIsPickerOpen] = useState(false)
   const [isVersionOpen, setIsVersionOpen] = useState(false)
@@ -145,6 +178,7 @@ function ModuleEditor({ data }: { data: ModuleEditorData }) {
   const isConflict = saveStatus === 'conflict'
 
   return (
+    <OpenQuestionsContext.Provider value={openQuestions}>
     <div className="flex flex-col">
       {/* Header */}
       <div className="flex flex-wrap items-end justify-between gap-4 mb-8">
@@ -295,6 +329,7 @@ function ModuleEditor({ data }: { data: ModuleEditorData }) {
         isOpen={isRewardOpen}
         module={{ id: module.id, title: module.title }}
         paths={paths}
+        moduleQuestions={(questions ?? []).filter(q => openQuestions.flowQuestionIds.includes(q.id))}
         onClose={() => setIsRewardOpen(false)}
         onCountChange={handleRewardCount}
       />
@@ -307,6 +342,7 @@ function ModuleEditor({ data }: { data: ModuleEditorData }) {
         onClose={() => setDismissedError(saveError)}
       />
     </div>
+    </OpenQuestionsContext.Provider>
   )
 }
 

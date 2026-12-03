@@ -3,7 +3,7 @@
 -- =============================================================================
 -- Run after 01_schema.sql and 02_functions.sql (policies call has_role()).
 -- RULE: update in place whenever a policy changes in the live DB.
--- Last synced with live DB: 2026-12-02 (T8.1 rozwój: zeszyty, wiśnia)
+-- Last synced with live DB: 2026-12-03 (T8.2 pytania otwarte)
 -- =============================================================================
 
 -- ---------- answer_tags ----------
@@ -129,6 +129,15 @@ CREATE POLICY "user_growth_owner_select" ON public.user_growth AS PERMISSIVE FOR
   USING ((auth.uid() = user_id));
 CREATE POLICY "user_growth_admin_select" ON public.user_growth AS PERMISSIVE FOR SELECT TO public
   USING (has_role('admin'::app_role));
+
+-- ---------- Pytania otwarte (T8.2): open_questions / user_open_answers / user_then_now ----------
+-- Biblioteka: tylko admin (użytkownik dostaje treść przez RPC).
+CREATE POLICY "open_questions_admin_all" ON public.open_questions AS PERMISSIVE FOR ALL TO public
+  USING (has_role('admin'::app_role))
+  WITH CHECK (has_role('admin'::app_role));
+-- Odpowiedzi i porównania: BRAK jakichkolwiek polityk – nikt (także admin) nie
+-- czyta ich bezpośrednio. Właściciel dostaje swoje przez RPC; dzięki temu schowana
+-- pierwsza odpowiedź też nie wycieknie przez zwykły SELECT.
 
 -- ---------- profiles ----------
 CREATE POLICY "profiles_select_own" ON public.profiles AS PERMISSIVE FOR SELECT TO authenticated

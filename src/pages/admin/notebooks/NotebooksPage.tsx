@@ -11,6 +11,13 @@ import {
   updateNotebook,
 } from '../../../api/notebooks.api'
 import { getPaths } from '../../../api/paths.api'
+import {
+  createOpenQuestion,
+  deleteOpenQuestion,
+  getOpenQuestions,
+  updateOpenQuestion,
+} from '../../../api/openQuestions.api'
+import type { OpenQuestion } from '../../../types/openQuestions'
 import { NOTEBOOK_COLOR_KEYS } from '../../../types/notebooks'
 import type { NotebookListItem, NotebookSettings, ShelfStatus } from '../../../types/notebooks'
 import type { Path } from '../../../types/paths'
@@ -19,39 +26,58 @@ import Toast from '../../../components/ui/popups/Toast'
 import { plural } from '../../../utils/notebooks'
 import { NotebookModal, type ColorSwap } from './components/NotebookModal'
 import { NotebooksTab } from './NotebooksTab'
+import { OpenQuestionModal } from './components/OpenQuestionModal'
+import { OpenQuestionsTab } from './OpenQuestionsTab'
 import { ShelvesTab } from './ShelvesTab'
 
-type TabType = 'notebooks' | 'shelves'
+type TabType = 'notebooks' | 'shelves' | 'questions'
 
 const TAB_LABELS: Record<TabType, string> = {
   notebooks: 'Zeszyty',
   shelves: 'Półki ścieżek',
+  questions: 'Pytania otwarte',
+}
+
+const TAB_HINTS: Record<TabType, string> = {
+  notebooks: 'Zeszyty na półce w zakładce Rozwój. Strony odkrywają się za ukończone moduły.',
+  shelves: 'Jak wygląda półka na każdej ścieżce i czego jej brakuje.',
+  questions: 'Pytania, na które użytkownik odpowiada dwa razy, żeby zobaczyć „wtedy i teraz”.',
 }
 
 /** /admin/notebooks — Rozwój content: notebooks (shelf order) and per-path shelf status. */
 export function NotebooksPage() {
   const [params, setParams] = useSearchParams()
-  const activeTab: TabType = params.get('tab') === 'shelves' ? 'shelves' : 'notebooks'
+  const tabParam = params.get('tab')
+  const activeTab: TabType = tabParam === 'shelves' || tabParam === 'questions' ? tabParam : 'notebooks'
 
   const [notebooks, setNotebooks] = useState<NotebookListItem[]>([])
   const [paths, setPaths] = useState<Path[]>([])
   const [status, setStatus] = useState<ShelfStatus>([])
+  const [questions, setQuestions] = useState<OpenQuestion[]>([])
   const [isLoading, setIsLoading] = useState(true)
   const [loadError, setLoadError] = useState<string | null>(null)
   const [toast, setToast] = useState('')
 
   const [modal, setModal] = useState<{ mode: 'create' } | { mode: 'edit'; notebook: NotebookListItem } | null>(null)
   const [toDelete, setToDelete] = useState<NotebookListItem | null>(null)
+  const [questionModal, setQuestionModal] = useState<{ question: OpenQuestion | null } | null>(null)
+  const [questionToDelete, setQuestionToDelete] = useState<OpenQuestion | null>(null)
   const orderRef = useRef<NotebookListItem[]>([])
 
   const load = useCallback(async () => {
     setLoadError(null)
     try {
-      const [nbs, pathList, shelf] = await Promise.all([getNotebooks(), getPaths(), getShelfStatus()])
+      const [nbs, pathList, shelf, questionList] = await Promise.all([
+        getNotebooks(),
+        getPaths(),
+        getShelfStatus(),
+        getOpenQuestions(),
+      ])
       setNotebooks(nbs)
       orderRef.current = nbs
       setPaths(pathList)
       setStatus(shelf)
+      setQuestions(questionList)
     } catch (err: unknown) {
       setLoadError(err instanceof Error ? err.message : 'Nie udało się pobrać zeszytów.')
     } finally {
@@ -114,6 +140,20 @@ export function NotebooksPage() {
     await load()
   }
 
+  const handleSubmitQuestion = async (text: string) => {
+    if (questionModal?.question) await updateOpenQuestion(questionModal.question.id, text)
+    else await createOpenQuestion(text)
+    setQuestionModal(null)
+    await load()
+  }
+
+  const handleDeleteQuestion = async () => {
+    if (!questionToDelete) return
+    await deleteOpenQuestion(questionToDelete.id)
+    setQuestionToDelete(null)
+    await load()
+  }
+
   return (
     <>
       <Toast open={Boolean(toast)} type="error" title="Mamy problem!" message={toast} position="top" durationMs={5000} onClose={() => setToast('')} />
@@ -125,15 +165,15 @@ export function NotebooksPage() {
               Panel Admina &gt; Rozwój &gt; {TAB_LABELS[activeTab]}
             </div>
             <h1 className="text-[36px] xl:text-[42px] font-bold text-dark font-manrope">{TAB_LABELS[activeTab]}</h1>
-            <p className="mt-1 text-dark/60">Zeszyty na półce w zakładce Rozwój. Strony odkrywają się za ukończone moduły.</p>
+            <p className="mt-1 text-dark/60">{TAB_HINTS[activeTab]}</p>
           </div>
 
-          {activeTab === 'notebooks' && (
+          {activeTab !== 'shelves' && (
             <button
-              onClick={() => setModal({ mode: 'create' })}
+              onClick={() => (activeTab === 'questions' ? setQuestionModal({ question: null }) : setModal({ mode: 'create' }))}
               className="bg-primary hover:bg-primary/90 text-white px-6 py-3 rounded-full font-medium text-[14px] xl:text-[15px] transition-colors flex items-center gap-2 shadow-soft cursor-pointer"
             >
-              <Plus className="size-4" /> Nowy zeszyt
+              <Plus className="size-4" /> {activeTab === 'questions' ? 'Nowe pytanie' : 'Nowy zeszyt'}
             </button>
           )}
         </div>
@@ -151,9 +191,6 @@ export function NotebooksPage() {
               {activeTab === tab && <div className="absolute bottom-[-1px] left-0 right-0 h-[2px] bg-primary" />}
             </button>
           ))}
-          <span className="pb-2 xl:pb-3 text-[14px] xl:text-[16px] font-medium text-dark/25" title="Dojdą w etapie 2">
-            Pytania otwarte <span className="text-[10px] uppercase">wkrótce</span>
-          </span>
         </div>
 
         {loadError && (
@@ -174,6 +211,13 @@ export function NotebooksPage() {
               onEdit={nb => setModal({ mode: 'edit', notebook: nb })}
               onDelete={setToDelete}
             />
+          ) : activeTab === 'questions' ? (
+            <OpenQuestionsTab
+              questions={questions}
+              paths={paths}
+              onEdit={question => setQuestionModal({ question })}
+              onDelete={setQuestionToDelete}
+            />
           ) : (
             <ShelvesTab status={status} />
           )}
@@ -189,6 +233,24 @@ export function NotebooksPage() {
         others={otherNotebooks}
         onSubmit={handleSubmit}
         onClose={() => setModal(null)}
+      />
+
+      <OpenQuestionModal
+        isOpen={questionModal !== null}
+        question={questionModal?.question ?? null}
+        onSubmit={handleSubmitQuestion}
+        onClose={() => setQuestionModal(null)}
+      />
+
+      <ConfirmDialog
+        open={questionToDelete !== null}
+        tone="danger"
+        title="Usunąć pytanie?"
+        description={<>Pytanie <b>„{questionToDelete?.text}”</b> zniknie z biblioteki.</>}
+        consequences={['Nie jest w żadnym module i nikt na nie nie odpowiedział, więc użytkownicy nic nie stracą.', 'Tej operacji nie można cofnąć.']}
+        confirmLabel="Tak, usuń pytanie"
+        onConfirm={handleDeleteQuestion}
+        onCancel={() => setQuestionToDelete(null)}
       />
 
       <ConfirmDialog

@@ -6,7 +6,7 @@
 --
 -- RULE: any change to the database MUST be reflected in these files in the same
 -- task (update the relevant statement in place, do not append migrations).
--- Last synced with live DB: 2026-12-02 (T8.1 rozwój: zeszyty, wiśnia)
+-- Last synced with live DB: 2026-12-03 (T8.2 pytania otwarte)
 --
 -- Not part of the rebuild: schema backup_t53_20261111 (one-off copy of the quiz
 -- tables taken before the T5.3 migration; no access for anon/authenticated).
@@ -359,6 +359,50 @@ CREATE TABLE public.user_growth (
 );
 COMMENT ON TABLE public.user_growth IS 'Wiśnia: najwyższy osiągnięty etap (nigdy nie maleje) i ostatni etap, za który pokazano gratulacje.';
 
+-- Pytania otwarte (T8.2): biblioteka pytań z panelu + odpowiedzi użytkownika.
+-- To samo pytanie stoi w dwóch modułach ścieżki: pierwsza odpowiedź = „wtedy”,
+-- druga = „teraz”. PRYWATNOŚĆ: odpowiedzi czyta tylko właściciel, admin widzi
+-- wyłącznie liczby (get_open_questions_overview).
+CREATE TABLE public.open_questions (
+  id uuid NOT NULL DEFAULT gen_random_uuid(),
+  text text NOT NULL,
+  created_at timestamp with time zone NOT NULL DEFAULT now(),
+  updated_at timestamp with time zone NOT NULL DEFAULT now(),
+  CONSTRAINT open_questions_pkey PRIMARY KEY (id),
+  CONSTRAINT open_questions_text_check CHECK (char_length(btrim(text)) BETWEEN 3 AND 200)
+);
+COMMENT ON TABLE public.open_questions IS 'Biblioteka pytań otwartych. Blok exercise-open-question trzyma tylko question_id; treść jest zawsze stąd.';
+
+CREATE TABLE public.user_open_answers (
+  user_id uuid NOT NULL,
+  question_id uuid NOT NULL,
+  module_id uuid NOT NULL,
+  answer text NOT NULL,
+  created_at timestamp with time zone NOT NULL DEFAULT now(),
+  updated_at timestamp with time zone NOT NULL DEFAULT now(),
+  CONSTRAINT user_open_answers_pkey PRIMARY KEY (user_id, question_id, module_id),
+  CONSTRAINT user_open_answers_user_id_fkey FOREIGN KEY (user_id) REFERENCES auth.users(id) ON DELETE CASCADE,
+  CONSTRAINT user_open_answers_question_id_fkey FOREIGN KEY (question_id) REFERENCES public.open_questions(id) ON DELETE RESTRICT,
+  CONSTRAINT user_open_answers_answer_check CHECK (char_length(btrim(answer)) BETWEEN 3 AND 1000)
+);
+COMMENT ON TABLE public.user_open_answers IS 'Odpowiedzi na pytania otwarte (prywatne). Najwyżej 2 na pytanie: wcześniejsza created_at = „wtedy”, późniejsza = „teraz”. Zapis tylko przez save_open_answer.';
+CREATE INDEX user_open_answers_question_id_idx ON public.user_open_answers USING btree (question_id);
+CREATE INDEX user_open_answers_module_id_idx ON public.user_open_answers USING btree (module_id);
+
+CREATE TABLE public.user_then_now (
+  user_id uuid NOT NULL,
+  question_id uuid NOT NULL,
+  change_text text,
+  created_at timestamp with time zone NOT NULL DEFAULT now(),
+  updated_at timestamp with time zone NOT NULL DEFAULT now(),
+  CONSTRAINT user_then_now_pkey PRIMARY KEY (user_id, question_id),
+  CONSTRAINT user_then_now_user_id_fkey FOREIGN KEY (user_id) REFERENCES auth.users(id) ON DELETE CASCADE,
+  CONSTRAINT user_then_now_question_id_fkey FOREIGN KEY (question_id) REFERENCES public.open_questions(id) ON DELETE RESTRICT,
+  CONSTRAINT user_then_now_change_text_check CHECK (change_text IS NULL OR char_length(btrim(change_text)) BETWEEN 3 AND 1000)
+);
+COMMENT ON TABLE public.user_then_now IS 'Odblokowane porównania „wtedy i teraz” (powstają przy drugiej odpowiedzi). change_text NULL = do uzupełnienia.';
+CREATE INDEX user_then_now_question_id_idx ON public.user_then_now USING btree (question_id);
+
 -- ---------- Row Level Security (enabled on every table) ----------
 ALTER TABLE public.profiles           ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.user_roles         ENABLE ROW LEVEL SECURITY;
@@ -389,6 +433,9 @@ ALTER TABLE public.notebook_pages     ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.notebook_page_modules ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.user_page_unlocks  ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.user_growth        ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.open_questions     ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.user_open_answers  ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.user_then_now      ENABLE ROW LEVEL SECURITY;
 
 -- ---------- Primary keys ----------
 ALTER TABLE public.answer_tags ADD CONSTRAINT answer_tags_pkey PRIMARY KEY (answer_id, tag_id);
@@ -452,6 +499,7 @@ ALTER TABLE public.modules ADD CONSTRAINT modules_cover_media_id_fkey FOREIGN KE
 ALTER TABLE public.modules ADD CONSTRAINT modules_created_by_fkey FOREIGN KEY (created_by) REFERENCES auth.users(id) ON DELETE SET NULL;
 -- Composite FK: the live version must belong to this module.
 ALTER TABLE public.modules ADD CONSTRAINT modules_live_version_fkey FOREIGN KEY (live_version_id, id) REFERENCES public.module_versions(id, module_id) ON DELETE RESTRICT;
+ALTER TABLE public.user_open_answers ADD CONSTRAINT user_open_answers_module_id_fkey FOREIGN KEY (module_id) REFERENCES public.modules(id) ON DELETE RESTRICT;
 ALTER TABLE public.profiles ADD CONSTRAINT profiles_id_fkey FOREIGN KEY (id) REFERENCES auth.users(id) ON DELETE CASCADE;
 ALTER TABLE public.questions ADD CONSTRAINT questions_media_id_fkey FOREIGN KEY (media_id) REFERENCES public.media_assets(id) ON DELETE SET NULL;
 ALTER TABLE public.questions ADD CONSTRAINT questions_path_id_fkey FOREIGN KEY (path_id) REFERENCES public.quiz_paths(id) ON DELETE CASCADE;
